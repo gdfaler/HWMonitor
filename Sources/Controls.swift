@@ -65,7 +65,7 @@ enum PowerMode {
             return
         }
         let script = "do shell script \"\(commands.joined(separator: " && "))\" "
-            + "with prompt \"HWMonitor меняет режим энергосбережения.\" with administrator privileges"
+            + tr("with prompt \"HWMonitor wants to change Low Power Mode.\" with administrator privileges", "with prompt \"HWMonitor меняет режим энергосбережения.\" with administrator privileges")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", script]
@@ -113,7 +113,7 @@ final class KeepAwake {
         if on, id == 0 {
             var created: IOPMAssertionID = 0
             let kr = IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                 "HWMonitor: не засыпать" as CFString, &created)
+                                                 tr("HWMonitor: keep awake", "HWMonitor: не засыпать") as CFString, &created)
             if kr == kIOReturnSuccess { id = created }
         } else if !on, id != 0 {
             IOPMAssertionRelease(id)

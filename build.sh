@@ -18,6 +18,11 @@ if pkill -f "$PWD/$APP/Contents/MacOS/HWMonitor" 2>/dev/null; then sleep 1; fi
 echo "→ Компилирую…"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# Папки языков: по ним macOS выбирает язык приложения и переводит системные меню.
+for lang in en ru; do
+    mkdir -p "$APP/Contents/Resources/$lang.lproj"
+    echo '"CFBundleName" = "HWMonitor";' > "$APP/Contents/Resources/$lang.lproj/InfoPlist.strings"
+done
 swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 \
     -import-objc-header Sources/Bridge.h Sources/*.swift -lIOReport \
     -o "$APP/Contents/MacOS/HWMonitor"
@@ -34,7 +39,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleDevelopmentRegion</key><string>ru</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>

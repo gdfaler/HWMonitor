@@ -67,13 +67,13 @@ enum Page: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .overview: return "Обзор"
-        case .cpu: return "Процессор и GPU"
-        case .sensors: return "Датчики"
-        case .memory: return "Память, диск, сеть"
-        case .power: return "Питание"
-        case .processes: return "Процессы"
-        case .controls: return "Управление"
+        case .overview: return tr("Overview", "Обзор")
+        case .cpu: return tr("CPU & GPU", "Процессор и GPU")
+        case .sensors: return tr("Sensors", "Датчики")
+        case .memory: return tr("Memory, Disk, Network", "Память, диск, сеть")
+        case .power: return tr("Power", "Питание")
+        case .processes: return tr("Processes", "Процессы")
+        case .controls: return tr("Controls", "Управление")
         }
     }
 
@@ -96,11 +96,11 @@ enum MenuBarMode: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .tempCPU: return "Температура и нагрузка"
-        case .temp: return "Температура"
-        case .cpu: return "Нагрузка CPU"
-        case .power: return "Мощность"
-        case .icon: return "Только значок"
+        case .tempCPU: return tr("Temperature and load", "Температура и нагрузка")
+        case .temp: return tr("Temperature", "Температура")
+        case .cpu: return tr("CPU load", "Нагрузка CPU")
+        case .power: return tr("Power", "Мощность")
+        case .icon: return tr("Icon only", "Только значок")
         }
     }
 }
@@ -156,9 +156,9 @@ enum Profile: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .cool: return "Прохладный"
-        case .balanced: return "Сбалансированный"
-        case .full: return "Максимум"
+        case .cool: return tr("Cool", "Прохладный")
+        case .balanced: return tr("Balanced", "Сбалансированный")
+        case .full: return tr("Maximum", "Максимум")
         }
     }
 
@@ -172,9 +172,9 @@ enum Profile: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .cool: return "Энергосбережение включено, фоновые приложения замедляются уже с 70°."
-        case .balanced: return "Полная мощность, автоохлаждение срабатывает с 85°."
-        case .full: return "Без ограничений, Mac не засыпает. Корпус будет горячим."
+        case .cool: return tr("Low Power Mode on; background apps are slowed down from 70°.", "Энергосбережение включено, фоновые приложения замедляются уже с 70°.")
+        case .balanced: return tr("Full performance; auto-cooling kicks in at 85°.", "Полная мощность, автоохлаждение срабатывает с 85°.")
+        case .full: return tr("No limits, Mac stays awake. Expect a hot chassis.", "Без ограничений, Mac не засыпает. Корпус будет горячим.")
         }
     }
 
@@ -653,7 +653,7 @@ final class AppModel: ObservableObject {
 
     func setSuspended(_ row: ProcRow, _ on: Bool) {
         if on, AppModel.vital.contains(row.name) {
-            alert = "«\(row.name)» нужен системе для работы интерфейса — приостанавливать его нельзя."
+            alert = tr("“\(row.name)” is needed by the system interface and can't be paused.", "«\(row.name)» нужен системе для работы интерфейса — приостанавливать его нельзя.")
             return
         }
         for pid in row.pids where pid != getpid() {
@@ -707,10 +707,10 @@ final class AppModel: ObservableObject {
             for row in victims { applyThrottle(row, true, auto: true) }
             if !victims.isEmpty {
                 let names = victims.map(\.name).joined(separator: ", ")
-                log("\(fmtTemp(temp)): замедлены \(names)")
+                log(tr("\(fmtTemp(temp)): slowed down \(names)", "\(fmtTemp(temp)): замедлены \(names)"))
                 if settings.coolNotify {
-                    Notifier.post(title: "Автоохлаждение: \(fmtTemp(temp))",
-                                  body: "Переведены на экономичные ядра: \(names).")
+                    Notifier.post(title: tr("Auto-cooling: \(fmtTemp(temp))", "Автоохлаждение: \(fmtTemp(temp))"),
+                                  body: tr("Moved to efficiency cores: \(names).", "Переведены на экономичные ядра: \(names)."))
                 }
             }
         }
@@ -732,9 +732,9 @@ final class AppModel: ObservableObject {
         }
         calmStreak = calmStreak.filter { autoGroups.contains($0.key) }
         if !released.isEmpty {
-            let note = "\(fmtTemp(temp)): приоритет возвращён — \(released.joined(separator: ", "))"
+            let note = tr("\(fmtTemp(temp)): priority restored — \(released.joined(separator: ", "))", "\(fmtTemp(temp)): приоритет возвращён — \(released.joined(separator: ", "))")
             log(note)
-            if settings.coolNotify { Notifier.post(title: "Автоохлаждение", body: note) }
+            if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
         }
         coolingActive = !autoGroups.isEmpty
         rebuildRows()
@@ -769,7 +769,7 @@ final class AppModel: ObservableObject {
         calmStreak.removeAll()
         if let note {
             log(note)
-            if settings.coolNotify { Notifier.post(title: "Автоохлаждение", body: note) }
+            if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
         }
         rebuildRows()
     }
@@ -799,7 +799,7 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.lowPowerBusy = false
             if case .failed(let message) = outcome {
-                self.alert = "Не удалось изменить режим энергосбережения.\n\(message)"
+                self.alert = tr("Couldn't change Low Power Mode.\n\(message)", "Не удалось изменить режим энергосбережения.\n\(message)")
             }
             self.refreshLowPower()
         }
@@ -839,7 +839,7 @@ final class AppModel: ObservableObject {
         do {
             try LoginItem.set(on)
         } catch {
-            alert = "Не удалось изменить автозапуск: \(error.localizedDescription)"
+            alert = tr("Couldn't change launch at login: \(error.localizedDescription)", "Не удалось изменить автозапуск: \(error.localizedDescription)")
         }
         loginItem = LoginItem.enabled
     }

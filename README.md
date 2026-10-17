@@ -4,7 +4,7 @@ A hardware monitor for Apple Silicon Macs: temperatures, per-core frequencies an
 
 ![Overview](docs/screenshots/overview.png)
 
-> The app's interface is in Russian and English (can be switched in settings).
+> The interface is in English and Russian. It follows the system language; you can also pick one in Controls → Monitor → Language.
 
 ## Features
 
@@ -50,7 +50,7 @@ From the repository folder:
 open HWMonitor.app
 ```
 
-`build.sh` compiles `Sources/*.swift` with `swiftc`, assembles `HWMonitor.app`, draws an icon (unless you put your own `icon.png` next to it) and signs the app locally. To launch it at login, move `HWMonitor.app` to Applications and turn the option on in the Controls section («Управление»).
+`build.sh` compiles `Sources/*.swift` with `swiftc`, assembles `HWMonitor.app`, draws an icon (unless you put your own `icon.png` next to it) and signs the app locally. To launch it at login, move `HWMonitor.app` to Applications and turn the option on in the Controls section.
 
 Downloaded builds (for example from Releases) are not notarized, so macOS blocks the first launch: allow it in System Settings → Privacy & Security → Open Anyway.
 
@@ -75,10 +75,9 @@ Low Power Mode is switched via `pmset`; macOS shows its standard administrator p
 ## Limitations
 
 - Uses undocumented interfaces (SMC, IOReport, `responsibility_get_pid_responsible_for_pid`). Not suitable for the App Store and may break in future macOS versions.
-- Apple does not document what SMC keys mean. Sensor groups were mapped on an M5 with a load test; on M1–M4 the keys are named differently, and some sensors may end up under «Прочие датчики» (Other). The chip power estimate is inferred from the same test.
+- Apple does not document what SMC keys mean. Sensor groups were mapped on an M5 with a load test; on M1–M4 the keys are named differently, and some sensors may end up under "Other sensors". The chip power estimate is inferred from the same test.
 - On Macs that have fans, fan speeds are only displayed — there is no fan control. The fan display has not been tested on real fans.
 - System processes can't be controlled without root; they are only shown.
-- The interface is Russian only.
 
 ## Development
 
@@ -89,6 +88,7 @@ Low Power Mode is switched via `pmset`; macOS shows its standard administrator p
 | `Probes.swift` | CPU, memory, GPU, disk, network, battery, thermal state |
 | `Processes.swift` | process list and per-process load |
 | `Controls.swift` | process priority, Low Power Mode, keep-awake, notifications, launch at login |
+| `Localization.swift` | interface language: `tr("English", "Русский")` for every UI string |
 | `Model.swift` | background sampling, history, auto-cooling, settings |
 | `App.swift`, `Views*.swift`, `Charts.swift`, `Theme.swift` | user interface |
 
