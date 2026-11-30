@@ -75,7 +75,7 @@ struct CPUTopology {
 /// Загрузка каждого ядра по счётчикам тиков ядра.
 final class CPULoadReader {
     private let host = mach_host_self()
-    private var previous: [(busy: UInt64, total: UInt64)] = []
+    private var previous: [[UInt32]] = []   // user, system, nice, idle
 
     func sample() -> [Double] {
         var cpuCount: natural_t = 0
@@ -87,20 +87,16 @@ final class CPULoadReader {
             vm_deallocate(mach_task_self_, vm_address_t(UInt(bitPattern: info)),
                           vm_size_t(Int(infoCount) * MemoryLayout<integer_t>.stride))
         }
-        var current: [(busy: UInt64, total: UInt64)] = []
-        for i in 0..<Int(cpuCount) {
-            let base = Int(CPU_STATE_MAX) * i
-            let user = UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]))
-            let system = UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]))
-            let nice = UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]))
-            let idle = UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]))
-            current.append((user + system + nice, user + system + nice + idle))
+        let states = [CPU_STATE_USER, CPU_STATE_SYSTEM, CPU_STATE_NICE, CPU_STATE_IDLE]
+        let current: [[UInt32]] = (0..<Int(cpuCount)).map { i in
+            states.map { UInt32(bitPattern: info[Int(CPU_STATE_MAX) * i + Int($0)]) }
         }
         defer { previous = current }
         guard previous.count == current.count else { return current.map { _ in 0 } }
         return zip(previous, current).map { old, new in
-            let total = new.total &- old.total
-            return total > 0 ? min(1, Double(new.busy &- old.busy) / Double(total)) : 0
+            let delta = zip(old, new).map { UInt64($1 &- $0) }
+            let total = delta.reduce(0, +)
+            return total > 0 ? Double(total - delta[3]) / Double(total) : 0
         }
     }
 }
@@ -281,8 +277,10 @@ final class NetReader {
         for (name, new) in current {
             guard let old = previous[name] else { continue }
             // Счётчики 32-битные и переполняются на 4 ГБ — вычитаем с переносом.
-            deltaIn += UInt64(new.rx &- old.rx)
-            deltaOut += UInt64(new.tx &- old.tx)
+            // Скачок больше половины диапазона — это сброс счётчика (интерфейс переподключился), а не переполнение.
+            let rx = new.rx &- old.rx, tx = new.tx &- old.tx
+            deltaIn += rx < 1 << 31 ? UInt64(rx) : 0
+            deltaOut += tx < 1 << 31 ? UInt64(tx) : 0
         }
         var result = NetSample()
         if previousTime > 0, now > previousTime {

@@ -4,23 +4,21 @@ import IOKit.pwr_mgt
 import ServiceManagement
 import UserNotifications
 
-// MARK: - Процессы
+// MARK: - Управление процессами
 
-enum ProcessControl {
-    /// Фоновый приоритет: планировщик держит процесс только на экономичных ядрах — он греет в разы меньше.
-    static func setBackground(_ pid: pid_t, _ on: Bool) -> Bool {
-        setpriority(PRIO_DARWIN_PROCESS, id_t(pid), on ? PRIO_DARWIN_BG : 0) == 0
+extension ProcessController {
+    /// Контроллер приложения: журнал и блокировка лежат в Application Support.
+    static func system() -> ProcessController {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "local.hwmonitor")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Блокировка держится, пока жив процесс: второй экземпляр не отменит действия первого.
+        let lock = open(folder.appendingPathComponent("control.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let owner = lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0
+        return ProcessController(backend: SystemProcessBackend(),
+                                 store: FileJournalStore(url: folder.appendingPathComponent("leases.json")),
+                                 boot: sysctlString("kern.bootsessionuuid") ?? "", isOwner: owner)
     }
-
-    static func suspend(_ pid: pid_t) -> Bool { kill(pid, SIGSTOP) == 0 }
-    static func resume(_ pid: pid_t) -> Bool { kill(pid, SIGCONT) == 0 }
-
-    static func quit(_ pid: pid_t) {
-        if let app = NSRunningApplication(processIdentifier: pid), app.terminate() { return }
-        kill(pid, SIGTERM)
-    }
-
-    static func forceQuit(_ pid: pid_t) { kill(pid, SIGKILL) }
 }
 
 // MARK: - Режим энергосбережения

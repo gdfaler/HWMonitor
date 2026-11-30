@@ -30,9 +30,9 @@ The main lever is background priority (`setpriority(PRIO_DARWIN_PROCESS, pid, PR
 
 Measured on a MacBook Air M5: a 4-thread test load heated the chip to 92–101 °C within seconds. Once it was moved to efficiency cores, the chip stayed at 48–51 °C while the load kept running (300–380% CPU).
 
-Auto-cooling slows down up to three of the heaviest background apps when the chip stays above the threshold for two samples in a row, or immediately if it is 10 °C or more above it. Priority is restored when the app has finished its heavy work and the chip has cooled down, or when you switch to that app. The frontmost app and system processes are never touched.
+Auto-cooling keeps at most three of the heaviest background apps slowed down at a time. It acts when the chip stays above the threshold for two samples in a row, or immediately if it is 10 °C or more above it. Priority is restored when the app has finished its heavy work and the chip has cooled down, or when you switch to that app. By default the frontmost app is left alone (this can be turned off); system processes and the interface components (Dock, Finder, WindowServer and the like) are never touched.
 
-On exit (including `SIGTERM`) the monitor restores normal priority to every slowed-down process and resumes paused ones; after a crash, this happens on the next launch.
+On exit (including `SIGTERM`) the monitor restores normal priority to every process it slowed down and resumes the ones it paused; what was already slowed or paused by something else is left as is. Each change is journalled before it is made, so after a crash or `SIGKILL` it is undone on the next launch — until then it stays in effect. Processes are identified by PID and start time, so a reused PID is never touched.
 
 ![Controls](docs/screenshots/controls.png)
 
@@ -87,11 +87,13 @@ Low Power Mode is switched via `pmset`; macOS shows its standard administrator p
 | `IOReport.swift`, `Bridge.h` | core frequencies and GPU power via IOReport |
 | `Probes.swift` | CPU, memory, GPU, disk, network, battery, thermal state |
 | `Processes.swift` | process list and per-process load |
-| `Controls.swift` | process priority, Low Power Mode, keep-awake, notifications, launch at login |
+| `ProcessGuard.swift` | every change to other processes: identity checks, protected list, recovery journal |
+| `Controls.swift` | Low Power Mode, keep-awake, notifications, launch at login |
 | `Localization.swift` | interface language: `tr("English", "Русский")` for every UI string |
 | `Model.swift` | background sampling, history, auto-cooling, settings |
 | `App.swift`, `Views*.swift`, `Charts.swift`, `Theme.swift` | user interface |
 
+- `./Tests/run.sh` tests process control; signals go only to its own child processes.
 - In the macOS 27 SDK, `@State` became a macro whose plugin ships only with Xcode, so the code uses the `@Local` wrapper from `Theme.swift` instead.
 - The monitor is frugal: the full sensor set is read only on the Sensors page, processes only while someone looks at them or auto-cooling is on, and charts are not recomputed while the window is hidden.
 - `HWMonitor --background` starts the app without its window (the same happens at login).

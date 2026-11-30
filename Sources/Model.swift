@@ -136,6 +136,17 @@ struct AppSettings: Codable, Equatable {
         coolExclusions = try c.decodeIfPresent(String.self, forKey: .coolExclusions) ?? d.coolExclusions
         keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? d.keepAwake
         keepDisplayAwake = try c.decodeIfPresent(Bool.self, forKey: .keepDisplayAwake) ?? d.keepDisplayAwake
+        sanitize()
+    }
+
+    private mutating func sanitize() {
+        func clamp(_ v: Double, _ range: ClosedRange<Double>, _ fallback: Double) -> Double {
+            v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : fallback
+        }
+        interval = clamp(interval, 1...60, 1)
+        windowMinutes = min(max(windowMinutes, 1), 15)
+        coolThreshold = clamp(coolThreshold, 60...100, 85)
+        coolMinCPU = clamp(coolMinCPU, 5...200, 25)
     }
 
     static func load() -> AppSettings {
@@ -346,6 +357,8 @@ struct ProcRow: Identifiable, Equatable {
     var owned: Bool
     var throttled: Bool
     var stopped: Bool
+    /// Процессы строки в том виде, в каком их видел пользователь: действие не уйдёт другому процессу с тем же pid.
+    var targets: [ProcIdentity]
 }
 
 @MainActor
@@ -374,6 +387,11 @@ struct CoolingEvent: Identifiable {
 final class AppIcons {
     static let shared = AppIcons()
     private var cache: [pid_t: (name: String?, icon: NSImage?)] = [:]
+
+    /// Значки завершившихся приложений не копим: их pid может достаться другому.
+    func prune(alive: Set<pid_t>) {
+        cache = cache.filter { alive.contains($0.key) }
+    }
 
     func info(_ pid: pid_t) -> (name: String?, icon: NSImage?) {
         if let cached = cache[pid] { return cached }
@@ -427,29 +445,36 @@ final class AppModel: ObservableObject {
     private var history: [HistoryPoint] = []
     private var sequence = 0
     private var procs: [ProcInfo] = []
-    private var throttledPids = Set<pid_t>()
-    private var throttledGroups = Set<pid_t>()
-    private var autoPids = Set<pid_t>()
-    private var autoGroups = Set<pid_t>()
-    private var suspendedPids = Set<pid_t>()
+    private let control = ProcessController.system()
+    /// Приложения, замедлённые целиком: ключ — pid владельца группы.
+    private var throttledGroups: [pid_t: (leader: ProcIdentity?, auto: Bool, since: Date)] = [:]
+    /// Процессы, которым пользователь вернул приоритет поштучно: заново их не замедляем.
+    private var exempt = Set<ProcIdentity>()
+    private var lastCoolingSample = Date.distantPast
     private var hotStreak = 0
     private var calmStreak: [pid_t: Int] = [:]
     private var lastMenuBarUpdate = 0.0
 
-    /// Приостановка этих процессов «заморозит» интерфейс системы.
-    private static let vital: Set<String> = [
-        "HWMonitor", "loginwindow", "WindowServer", "Dock", "Finder", "SystemUIServer", "ControlCenter", "launchd",
-    ]
+    /// Сколько приложений автоохлаждение держит замедленными одновременно.
+    private static let autoLimit = 3
 
     private init() {
         settings = AppSettings.load()
         sampler = Sampler(topology: topology)
-        recoverFromPreviousRun()
+        control.recover()
+        // Старый журнал хранил голые pid: слать по ним сигналы нельзя.
+        UserDefaults.standard.removeObject(forKey: "throttledPids")
+        UserDefaults.standard.removeObject(forKey: "suspendedPids")
         sampler.onSnapshot = { [weak self] snapshot in
             MainActor.assumeIsolated { self?.ingest(snapshot) }
         }
         sampler.onProcesses = { [weak self] list in
             MainActor.assumeIsolated { self?.ingest(processes: list) }
+        }
+        // Приложению, к которому переключились, приоритет возвращаем сразу, не дожидаясь замера.
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                                          object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.releaseFrontmost() }
         }
         sampler.start(interval: settings.interval)
         updateDemand()
@@ -486,7 +511,7 @@ final class AppModel: ObservableObject {
     }
 
     private func updateDemand() {
-        let touched = !throttledPids.isEmpty || !suspendedPids.isEmpty
+        let touched = !control.leases.isEmpty
         sampler.setDemand(allSensors: windowVisible && page == .sensors,
                           processes: windowVisible || popoverVisible || settings.autoCool || touched)
     }
@@ -579,24 +604,25 @@ final class AppModel: ObservableObject {
 
     private func ingest(processes list: [ProcInfo]) {
         procs = list
-        let alive = Set(list.map(\.pid))
-        throttledPids.formIntersection(alive)
-        autoPids.formIntersection(alive)
-        suspendedPids.formIntersection(alive)
+        control.prune()
+        AppIcons.shared.prune(alive: Set(list.flatMap { [$0.pid, $0.responsible] }))
+        let leaders = Dictionary(list.compactMap { p in p.identity.map { (p.pid, $0) } }, uniquingKeysWith: { a, _ in a })
         let owners = Set(list.map(\.responsible))
-        throttledGroups.formIntersection(owners)
-        autoGroups.formIntersection(owners)
+        throttledGroups = throttledGroups.filter { pid, group in
+            owners.contains(pid) && (group.leader == nil || leaders[pid] == nil || leaders[pid] == group.leader)
+        }
 
         // Приложение могло запустить новые процессы — они тоже должны остаться на экономичных ядрах.
-        for proc in list where proc.owned && throttledGroups.contains(proc.responsible) && !throttledPids.contains(proc.pid) {
-            if ProcessControl.setBackground(proc.pid, true) {
-                throttledPids.insert(proc.pid)
-                if autoGroups.contains(proc.responsible) { autoPids.insert(proc.pid) }
-            }
+        exempt.formIntersection(list.compactMap(\.identity))
+        for proc in list where proc.owned {
+            guard let id = proc.identity, let group = throttledGroups[proc.responsible], !exempt.contains(id) else { continue }
+            control.adopt(id, auto: group.auto, since: group.since)
+            guard control.leases[id]?.background != true else { continue }
+            _ = control.throttle(id, auto: group.auto)
         }
         rebuildRows()
         evaluateCooling()
-        persistTouched()
+        updateDemand()
     }
 
     private func rebuildRows() {
@@ -604,7 +630,7 @@ final class AppModel: ObservableObject {
         for proc in procs { groups[proc.owned ? proc.responsible : proc.pid, default: []].append(proc) }
         processes.grouped = groups.map { row(owner: $0.key, members: $0.value, isGroup: true) }
         processes.flat = procs.map { row(owner: $0.pid, members: [$0], isGroup: false) }
-        processes.throttledCount = throttledPids.count
+        processes.throttledCount = control.leases.values.filter(\.background).count
         processes.stoppedCount = procs.filter(\.stopped).count
     }
 
@@ -617,127 +643,185 @@ final class AppModel: ObservableObject {
         let knownCPU = known.reduce(0) { $0 + $1.cpu }
         let pShare = knownCPU > 0 ? known.reduce(0) { $0 + $1.pShare * $1.cpu } / knownCPU : -1
         let pids = members.map(\.pid)
+        let targets = members.compactMap(\.identity)
+        let slowed = !targets.isEmpty && targets.allSatisfy { control.leases[$0]?.background == true }
         return ProcRow(id: (isGroup ? "g" : "p") + String(owner), mainPid: owner, isGroup: isGroup, name: name,
                        pids: pids, cpu: cpu, mem: members.reduce(0) { $0 + $1.mem },
                        power: members.reduce(0) { $0 + $1.power }, pShare: pShare, owned: lead.owned,
-                       throttled: isGroup && throttledGroups.contains(owner) || pids.allSatisfy(throttledPids.contains),
-                       stopped: members.allSatisfy(\.stopped))
+                       throttled: isGroup && throttledGroups[owner] != nil || slowed,
+                       stopped: members.allSatisfy(\.stopped), targets: targets)
     }
 
     func setThrottled(_ row: ProcRow, _ on: Bool) {
-        applyThrottle(row, on, auto: false)
+        report(on ? applyThrottle(row, auto: false) : releaseThrottle(row), row)
         rebuildRows()
-        persistTouched()
+        updateDemand()
     }
 
-    private func applyThrottle(_ row: ProcRow, _ on: Bool, auto: Bool) {
-        for pid in row.pids where pid != getpid() {
-            guard ProcessControl.setBackground(pid, on) else { continue }
-            if on {
-                throttledPids.insert(pid)
-                if auto { autoPids.insert(pid) }
-            } else {
-                throttledPids.remove(pid)
-                autoPids.remove(pid)
-            }
+    /// Строку с системным процессом не трогаем целиком, а не только этот процесс.
+    private func isProtected(_ row: ProcRow) -> Bool {
+        row.targets.contains { control.validate($0) == .protected }
+    }
+
+    private func applyThrottle(_ row: ProcRow, auto: Bool) -> [ActionResult] {
+        guard !isProtected(row) else { return [.protected] }
+        exempt.subtract(row.targets)
+        let results = row.targets.map { control.throttle($0, auto: auto) }
+        if row.isGroup, results.contains(.done) || (!auto && results.contains(.already)) {
+            throttledGroups[row.mainPid] = (row.targets.first { $0.pid == row.mainPid }, auto, throttledGroups[row.mainPid]?.since ?? Date().addingTimeInterval(-1))
         }
-        guard row.isGroup else { return }
-        if on {
-            throttledGroups.insert(row.mainPid)
-            if auto { autoGroups.insert(row.mainPid) }
+        return results
+    }
+
+    private func releaseThrottle(_ row: ProcRow) -> [ActionResult] {
+        if row.isGroup {
+            throttledGroups[row.mainPid] = nil
         } else {
-            throttledGroups.remove(row.mainPid)
-            autoGroups.remove(row.mainPid)
+            exempt.formUnion(row.targets)
         }
+        return row.targets.map { control.unthrottle($0) }
     }
 
     func setSuspended(_ row: ProcRow, _ on: Bool) {
-        if on, AppModel.vital.contains(row.name) {
-            alert = tr("“\(row.name)” is needed by the system interface and can't be paused.", "«\(row.name)» нужен системе для работы интерфейса — приостанавливать его нельзя.")
+        if on, isProtected(row) {
+            report([.protected], row)
             return
         }
-        for pid in row.pids where pid != getpid() {
-            if on {
-                if ProcessControl.suspend(pid) { suspendedPids.insert(pid) }
-            } else if ProcessControl.resume(pid) {
-                suspendedPids.remove(pid)
-            }
-        }
-        persistTouched()
+        report(row.targets.map { on ? control.suspend($0) : control.resume($0) }, row)
+        updateDemand()
         sampler.refreshProcesses()
     }
 
     func quit(_ row: ProcRow, force: Bool) {
-        if force {
-            for pid in row.pids where pid != getpid() { ProcessControl.forceQuit(pid) }
-        } else {
-            ProcessControl.quit(row.mainPid)
+        if isProtected(row) {
+            report([.protected], row)
+        } else if force {
+            report(row.targets.map { control.terminate($0, force: true) }, row)
+        } else if let main = row.targets.first(where: { $0.pid == row.mainPid }) ?? row.targets.first {
+            // Обычное «Завершить» отдаём самому приложению: оно спросит про несохранённое.
+            if let refusal = control.validate(main) {
+                report([refusal], row)
+                return
+            }
+            // Приостановленное приложение не услышит просьбу закрыться.
+            row.targets.forEach { control.resumeOwn($0) }
+            if NSRunningApplication(processIdentifier: main.pid)?.terminate() != true {
+                report([control.terminate(main, force: false)], row)
+            }
         }
         sampler.refreshProcesses()
     }
 
+    /// Говорим пользователю о том, что сделать не удалось. Завершившиеся процессы ошибкой не считаем.
+    private func report(_ results: [ActionResult], _ row: ProcRow) {
+        let bad = results.filter { $0 == .protected || $0 == .denied || $0 == .failed || $0 == .mismatch }
+        guard !bad.isEmpty else { return }
+        if !control.isOwner {
+            alert = tr("Another copy of HWMonitor is running and controls processes. Quit it first.",
+                       "Запущена ещё одна копия HWMonitor, и процессами управляет она. Сначала закройте её.")
+        } else if bad.contains(.protected) {
+            alert = tr("“\(row.name)” is needed by the system and is left alone.",
+                       "«\(row.name)» нужен системе — монитор его не трогает.")
+        } else {
+            alert = tr("“\(row.name)”: failed for \(bad.count) of \(results.count) processes.",
+                       "«\(row.name)»: не удалось для \(bad.count) из \(results.count) процессов.")
+        }
+    }
+
     /// Возвращает обычный приоритет всем замедленным процессам.
     func releaseAllThrottled() {
-        for pid in throttledPids { _ = ProcessControl.setBackground(pid, false) }
-        throttledPids.removeAll()
+        for id in Array(control.leases.keys) { control.release(id) }
         throttledGroups.removeAll()
-        autoPids.removeAll()
-        autoGroups.removeAll()
+        calmStreak.removeAll()
         coolingActive = false
         rebuildRows()
-        persistTouched()
+        updateDemand()
     }
 
     // MARK: Автоохлаждение
 
+    private var autoOwners: Set<pid_t> {
+        Set(throttledGroups.filter { $0.value.auto }.keys)
+    }
+
     private func evaluateCooling() {
         guard settings.autoCool else {
-            if coolingActive || !autoPids.isEmpty { releaseAuto(note: nil) }
+            if coolingActive || !autoOwners.isEmpty { releaseAuto() }
             return
         }
-        guard let temp = latest.tempSoC else { return }
+        // Проходы по процессам бывают и внеочередными: один замер температуры дважды не считаем.
+        guard latest.time != lastCoolingSample else { return }
+        lastCoolingSample = latest.time
+
+        let temp = latest.tempSoC
         let pressured = settings.coolOnPressure && latest.thermalLevel >= 1
-        let hot = temp >= settings.coolThreshold || pressured
+        let hot = (temp.map { $0 >= settings.coolThreshold } ?? false) || pressured
         hotStreak = hot ? hotStreak + 1 : 0
+        let reading = temp.map { fmtTemp($0) } ?? tr("thermal pressure", "тепловое давление")
 
         // Два замера подряд, чтобы не реагировать на короткий всплеск; при сильном перегреве — сразу:
         // без вентилятора чип набирает десятки градусов за секунды.
-        if hotStreak >= 2 || (hot && temp >= settings.coolThreshold + 10) {
-            let victims = coolingCandidates()
-            for row in victims { applyThrottle(row, true, auto: true) }
-            if !victims.isEmpty {
-                let names = victims.map(\.name).joined(separator: ", ")
-                log(tr("\(fmtTemp(temp)): slowed down \(names)", "\(fmtTemp(temp)): замедлены \(names)"))
+        let overheated = temp.map { $0 >= settings.coolThreshold + 10 } ?? false
+        if hotStreak >= 2 || (hot && overheated) {
+            var slowed: [String] = []
+            for row in coolingCandidates() where autoOwners.count < AppModel.autoLimit {
+                if applyThrottle(row, auto: true).contains(.done) { slowed.append(row.name) }
+            }
+            if !slowed.isEmpty {
+                let names = slowed.joined(separator: ", ")
+                log(tr("\(reading): slowed down \(names)", "\(reading): замедлены \(names)"))
                 if settings.coolNotify {
-                    Notifier.post(title: tr("Auto-cooling: \(fmtTemp(temp))", "Автоохлаждение: \(fmtTemp(temp))"),
+                    Notifier.post(title: tr("Auto-cooling: \(reading)", "Автоохлаждение: \(reading)"),
                                   body: tr("Moved to efficiency cores: \(names).", "Переведены на экономичные ядра: \(names)."))
                 }
             }
         }
 
-        // Приоритет возвращаем, когда приложение закончило тяжёлую работу или пользователь перешёл к нему.
+        // Приоритет возвращаем, когда приложение закончило тяжёлую работу.
         // Просто по остыванию возвращать нельзя: нагрузка тут же раскалит чип снова.
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let cooled = temp <= settings.coolThreshold - 10 && latest.thermalLevel == 0
+        // Без показаний датчика и без давления держать приложения замедленными тоже не за что.
+        let cooled = (temp.map { $0 <= settings.coolThreshold - 10 } ?? true) && latest.thermalLevel == 0
         var released: [String] = []
-        for row in processes.grouped where autoGroups.contains(row.mainPid) {
-            let switchedTo = settings.coolSpareFrontmost && row.mainPid == front
-            let calm = cooled && row.cpu < settings.coolMinCPU
+        for row in processes.grouped where autoOwners.contains(row.mainPid) {
+            let calm = cooled && (temp == nil || row.cpu < settings.coolMinCPU)
             calmStreak[row.mainPid] = calm ? (calmStreak[row.mainPid] ?? 0) + 1 : 0
-            if switchedTo || (calmStreak[row.mainPid] ?? 0) >= 3 {
-                applyThrottle(row, false, auto: true)
-                calmStreak[row.mainPid] = nil
+            if (calmStreak[row.mainPid] ?? 0) >= 3 {
+                releaseAutoRow(row)
                 released.append(row.name)
             }
         }
-        calmStreak = calmStreak.filter { autoGroups.contains($0.key) }
-        if !released.isEmpty {
-            let note = tr("\(fmtTemp(temp)): priority restored — \(released.joined(separator: ", "))", "\(fmtTemp(temp)): приоритет возвращён — \(released.joined(separator: ", "))")
-            log(note)
-            if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
-        }
-        coolingActive = !autoGroups.isEmpty
+        calmStreak = calmStreak.filter { autoOwners.contains($0.key) }
+        noteReleased(released, reading)
+        releaseFrontmost()
+        coolingActive = !autoOwners.isEmpty
         rebuildRows()
+    }
+
+    private func releaseAutoRow(_ row: ProcRow) {
+        for id in row.targets where control.leases[id]?.auto == true { control.release(id) }
+        throttledGroups[row.mainPid] = nil
+        calmStreak[row.mainPid] = nil
+    }
+
+    private func releaseFrontmost() {
+        guard settings.coolSpareFrontmost, let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+        var released: [String] = []
+        for row in processes.grouped where autoOwners.contains(row.mainPid) && (row.mainPid == front || row.pids.contains(front)) {
+            releaseAutoRow(row)
+            released.append(row.name)
+        }
+        guard !released.isEmpty else { return }
+        noteReleased(released, fmtTemp(latest.tempSoC))
+        coolingActive = !autoOwners.isEmpty
+        rebuildRows()
+    }
+
+    private func noteReleased(_ names: [String], _ reading: String) {
+        guard !names.isEmpty else { return }
+        let list = names.joined(separator: ", ")
+        let note = tr("\(reading): priority restored — \(list)", "\(reading): приоритет возвращён — \(list)")
+        log(note)
+        if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
     }
 
     private func coolingCandidates() -> [ProcRow] {
@@ -747,30 +831,22 @@ final class AppModel: ObservableObject {
         return processes.grouped
             .filter { row in
                 row.owned && !row.throttled && !row.stopped && row.cpu >= settings.coolMinCPU
+                    && !row.targets.isEmpty
                     && !row.pids.contains(getpid())
-                    && !(settings.coolSpareFrontmost && row.mainPid == front)
-                    && !AppModel.vital.contains(row.name)
+                    && !(settings.coolSpareFrontmost && (row.mainPid == front || front.map(row.pids.contains) == true))
+                    && !isProtected(row)
                     && !excluded.contains(row.name.lowercased())
             }
             .sorted { $0.cpu > $1.cpu }
-            .prefix(3)
-            .map { $0 }
     }
 
-    private func releaseAuto(note: String?) {
-        for pid in autoPids {
-            if ProcessControl.setBackground(pid, false) { throttledPids.remove(pid) }
-        }
-        throttledGroups.subtract(autoGroups)
-        autoPids.removeAll()
-        autoGroups.removeAll()
+    /// Снимает всё, что замедлило автоохлаждение; ручные замедления не трогает.
+    private func releaseAuto() {
+        for (id, lease) in control.leases where lease.auto { control.release(id) }
+        throttledGroups = throttledGroups.filter { !$0.value.auto }
         coolingActive = false
         hotStreak = 0
         calmStreak.removeAll()
-        if let note {
-            log(note)
-            if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
-        }
         rebuildRows()
     }
 
@@ -854,36 +930,14 @@ final class AppModel: ObservableObject {
             keepAwake.apply(system: settings.keepAwake, display: settings.keepDisplayAwake)
         }
         if settings.autoCool, settings.coolNotify, !(old.autoCool && old.coolNotify) { Notifier.requestAuthorization() }
-        if !settings.autoCool, old.autoCool { releaseAuto(note: nil) }
+        if !settings.autoCool, old.autoCool { releaseAuto() }
     }
 
     // MARK: Завершение работы
 
     /// Замедленные и приостановленные процессы нельзя бросать в таком виде, когда монитор закрывается.
     func shutdown() {
-        for pid in throttledPids { _ = ProcessControl.setBackground(pid, false) }
-        for pid in suspendedPids { _ = ProcessControl.resume(pid) }
+        control.restoreAll()
         keepAwake.apply(system: false, display: false)
-        UserDefaults.standard.removeObject(forKey: "throttledPids")
-        UserDefaults.standard.removeObject(forKey: "suspendedPids")
-    }
-
-    private func persistTouched() {
-        updateDemand()
-        UserDefaults.standard.set(throttledPids.map { Int($0) }, forKey: "throttledPids")
-        UserDefaults.standard.set(suspendedPids.map { Int($0) }, forKey: "suspendedPids")
-    }
-
-    /// Если прошлый запуск упал, возвращаем тронутым процессам обычное состояние.
-    private func recoverFromPreviousRun() {
-        let defaults = UserDefaults.standard
-        for value in defaults.array(forKey: "throttledPids") as? [Int] ?? [] {
-            _ = ProcessControl.setBackground(pid_t(value), false)
-        }
-        for value in defaults.array(forKey: "suspendedPids") as? [Int] ?? [] {
-            _ = ProcessControl.resume(pid_t(value))
-        }
-        defaults.removeObject(forKey: "throttledPids")
-        defaults.removeObject(forKey: "suspendedPids")
     }
 }

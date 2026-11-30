@@ -1,5 +1,6 @@
 # Результат сборки
 HWMonitor.app/
+.build.*/
 # Иконку build.sh рисует сам, если рядом нет своей
 icon.png
 .DS_Store

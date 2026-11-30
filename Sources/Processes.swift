@@ -11,6 +11,7 @@ struct ProcInfo: Identifiable {
     var power: Double        // Вт, 0 если неизвестно
     var responsible: pid_t   // приложение, которому принадлежит процесс
     var stopped: Bool
+    var identity: ProcIdentity? = nil   // только у своих процессов
     var id: pid_t { pid }
 }
 
@@ -24,10 +25,10 @@ final class ProcessSampler {
 
     private typealias ResponsibleFn = @convention(c) (pid_t) -> pid_t
 
-    private var previous: [pid_t: Counters] = [:]
+    private var previous: [ProcIdentity: Counters] = [:]
     private var previousTime = 0.0
-    private var names: [pid_t: String] = [:]
-    private var responsibles: [pid_t: pid_t] = [:]
+    private var names: [ProcIdentity: String] = [:]
+    private var responsibles: [ProcIdentity: pid_t] = [:]
     private var others: [ProcInfo] = []
     private var pass = 0
     private var timebase = mach_timebase_info_data_t()
@@ -51,24 +52,27 @@ final class ProcessSampler {
         let hasBaseline = previousTime > 0 && dt > 0.2
 
         var result: [ProcInfo] = []
-        var counters: [pid_t: Counters] = [:]
+        var counters: [ProcIdentity: Counters] = [:]
         var owned = Set<pid_t>()
+        var identities = Set<ProcIdentity>()
         for pid in pids.prefix(max(0, count)) where pid > 0 {
             var usage = rusage_info_v6()
             let ok = withUnsafeMutablePointer(to: &usage) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V6, $0) }
             }
-            guard ok == 0 else { continue }
+            guard ok == 0, let bsd = SystemProcessBackend.bsdInfo(pid) else { continue }
+            let identity = SystemProcessBackend.identity(pid, bsd)
             owned.insert(pid)
+            identities.insert(identity)
             let fresh = Counters(cpu: usage.ri_user_time + usage.ri_system_time,
                                  pcpu: usage.ri_user_ptime + usage.ri_system_ptime,
                                  energy: usage.ri_energy_nj)
-            counters[pid] = fresh
+            counters[identity] = fresh
 
             var cpu = 0.0
             var pShare = -1.0
             var power = 0.0
-            if hasBaseline, let old = previous[pid], fresh.cpu >= old.cpu {
+            if hasBaseline, let old = previous[identity], fresh.cpu >= old.cpu {
                 let ticks = fresh.cpu - old.cpu
                 let nanos = Double(ticks) * Double(timebase.numer) / Double(timebase.denom)
                 cpu = nanos / (dt * 1e9) * 100
@@ -76,24 +80,23 @@ final class ProcessSampler {
                 if fresh.energy >= old.energy { power = Double(fresh.energy - old.energy) / 1e9 / dt }
             }
 
-            var bsd = proc_bsdinfo()
-            let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
-            result.append(ProcInfo(pid: pid, name: name(of: pid), owned: true, cpu: cpu, pShare: pShare,
-                                   mem: usage.ri_phys_footprint, power: power, responsible: responsible(for: pid),
-                                   stopped: got > 0 && bsd.pbi_status == UInt32(SSTOP)))
+            result.append(ProcInfo(pid: pid, name: name(of: identity), owned: bsd.pbi_uid == getuid(), cpu: cpu, pShare: pShare,
+                                   mem: usage.ri_phys_footprint, power: power, responsible: responsible(for: identity),
+                                   stopped: bsd.pbi_status == UInt32(SSTOP), identity: identity))
         }
         previous = counters
         previousTime = now
-        names = names.filter { owned.contains($0.key) }
-        responsibles = responsibles.filter { owned.contains($0.key) }
+        names = names.filter { identities.contains($0.key) }
+        responsibles = responsibles.filter { identities.contains($0.key) }
 
         if pass % 3 == 0 { others = foreignProcesses(excluding: owned) }
         pass += 1
         return result + others
     }
 
-    private func name(of pid: pid_t) -> String {
-        if let cached = names[pid] { return cached }
+    private func name(of identity: ProcIdentity) -> String {
+        let pid = identity.pid
+        if let cached = names[identity] { return cached }
         var path = [CChar](repeating: 0, count: 4096)
         var name = ""
         if proc_pidpath(pid, &path, UInt32(path.count)) > 0 {
@@ -105,18 +108,19 @@ final class ProcessSampler {
             name = String(cString: short)
         }
         if name.isEmpty { name = "pid \(pid)" }
-        names[pid] = name
+        names[identity] = name
         return name
     }
 
-    private func responsible(for pid: pid_t) -> pid_t {
-        if let cached = responsibles[pid] { return cached }
+    private func responsible(for identity: ProcIdentity) -> pid_t {
+        let pid = identity.pid
+        if let cached = responsibles[identity] { return cached }
         var owner = pid
         if let fn = responsibleFn {
             let r = fn(pid)
             if r > 0 { owner = r }
         }
-        responsibles[pid] = owner
+        responsibles[identity] = owner
         return owner
     }
 
@@ -135,8 +139,8 @@ final class ProcessSampler {
     }
 }
 
-/// Запускает системную утилиту и возвращает её вывод.
-func runTool(_ path: String, _ arguments: [String]) -> String? {
+/// Запускает системную утилиту и возвращает её вывод. Зависшую утилиту обрывает, чтобы не встала очередь замеров.
+func runTool(_ path: String, _ arguments: [String], timeout: Double = 5) -> String? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = arguments
@@ -144,7 +148,11 @@ func runTool(_ path: String, _ arguments: [String]) -> String? {
     process.standardOutput = pipe
     process.standardError = FileHandle.nullDevice
     do { try process.run() } catch { return nil }
+    let watchdog = DispatchWorkItem { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
+    watchdog.cancel()
+    guard process.terminationStatus == 0 else { return nil }
     return String(data: data, encoding: .utf8)
 }
