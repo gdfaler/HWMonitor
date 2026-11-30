@@ -81,10 +81,10 @@ func tempSeverity(_ t: Double) -> Severity {
 
 func tempLabel(_ t: Double) -> String {
     switch tempSeverity(t) {
-    case .good: return "Норма"
-    case .warning: return "Тепло"
-    case .serious: return "Горячо"
-    case .critical: return "Предел"
+    case .good: return tr("Normal", "Норма")
+    case .warning: return tr("Warm", "Тепло")
+    case .serious: return tr("Hot", "Горячо")
+    case .critical: return tr("Limit", "Предел")
     }
 }
 
@@ -94,29 +94,29 @@ func thermalSeverity(_ level: Int) -> Severity {
 
 func thermalTitle(_ level: Int) -> String {
     switch level {
-    case ...0: return "Норма"
-    case 1: return "Умеренный нагрев"
-    case 2: return "Сильный нагрев"
-    case 3: return "Критический нагрев"
-    default: return "Аварийный режим"
+    case ...0: return tr("Normal", "Норма")
+    case 1: return tr("Moderate", "Умеренный нагрев")
+    case 2: return tr("Heavy", "Сильный нагрев")
+    case 3: return tr("Critical", "Критический нагрев")
+    default: return tr("Emergency", "Аварийный режим")
     }
 }
 
 func thermalDetail(_ level: Int) -> String {
     switch level {
-    case ...0: return "macOS не ограничивает производительность."
-    case 1: return "macOS начала снижать частоту чипа, чтобы сдержать нагрев."
-    case 2: return "Производительность заметно ограничена из-за нагрева."
-    default: return "Жёсткое ограничение: система близка к перегреву."
+    case ...0: return tr("macOS is not limiting performance.", "macOS не ограничивает производительность.")
+    case 1: return tr("macOS has started lowering the chip clock to contain heat.", "macOS начала снижать частоту чипа, чтобы сдержать нагрев.")
+    case 2: return tr("Performance is noticeably limited by heat.", "Производительность заметно ограничена из-за нагрева.")
+    default: return tr("Hard limit: the system is close to overheating.", "Жёсткое ограничение: система близка к перегреву.")
     }
 }
 
 // MARK: - Форматирование
 
-private let ruLocale = Locale(identifier: "ru_RU")
+private let numberLocale = Locale(identifier: Language.current == .ru ? "ru_RU" : "en_US")
 
 func fmtNumber(_ value: Double, digits: Int) -> String {
-    String(format: "%.\(digits)f", locale: ruLocale, value)
+    String(format: "%.\(digits)f", locale: numberLocale, value)
 }
 
 func fmtTemp(_ value: Double?) -> String {
@@ -130,28 +130,28 @@ func fmtPct(_ fraction: Double) -> String {
 func fmtWatts(_ value: Double?) -> String {
     guard let value else { return "—" }
     let watts = abs(value)
-    return fmtNumber(watts, digits: watts >= 10 ? 0 : watts >= 1 ? 1 : 2) + " Вт"
+    return fmtNumber(watts, digits: watts >= 10 ? 0 : watts >= 1 ? 1 : 2) + tr(" W", " Вт")
 }
 
 func fmtBytes(_ bytes: UInt64) -> String {
     let gb = Double(bytes) / 1_073_741_824
-    if gb >= 1 { return fmtNumber(gb, digits: gb >= 100 ? 0 : 1) + " ГБ" }
-    return fmtNumber(Double(bytes) / 1_048_576, digits: 0) + " МБ"
+    if gb >= 1 { return fmtNumber(gb, digits: gb >= 100 ? 0 : 1) + tr(" GB", " ГБ") }
+    return fmtNumber(Double(bytes) / 1_048_576, digits: 0) + tr(" MB", " МБ")
 }
 
 func fmtRate(_ bytesPerSecond: Double) -> String {
     let kb = bytesPerSecond / 1024
-    if kb >= 1024 { return fmtNumber(kb / 1024, digits: kb >= 10240 ? 0 : 1) + " МБ/с" }
-    return fmtNumber(kb, digits: 0) + " КБ/с"
+    if kb >= 1024 { return fmtNumber(kb / 1024, digits: kb >= 10240 ? 0 : 1) + tr(" MB/s", " МБ/с") }
+    return fmtNumber(kb, digits: 0) + tr(" KB/s", " КБ/с")
 }
 
 func fmtFreq(_ mhz: Double?) -> String {
     guard let mhz else { return "—" }
-    return fmtNumber(mhz / 1000, digits: 2) + " ГГц"
+    return fmtNumber(mhz / 1000, digits: 2) + tr(" GHz", " ГГц")
 }
 
 func fmtMinutes(_ minutes: Int) -> String {
-    minutes >= 60 ? "\(minutes / 60) ч \(minutes % 60) мин" : "\(minutes) мин"
+    minutes >= 60 ? tr("\(minutes / 60) h \(minutes % 60) min", "\(minutes / 60) ч \(minutes % 60) мин") : tr("\(minutes) min", "\(minutes) мин")
 }
 
 // MARK: - Общие элементы

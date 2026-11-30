@@ -7,7 +7,7 @@ private let gpuColor = Palette.aqua
 
 private func pctAxis(_ v: Double) -> String { "\(Int(v))%" }
 private func tempAxis(_ v: Double) -> String { "\(Int(v))°" }
-private func wattAxis(_ v: Double) -> String { fmtNumber(v, digits: 0) + " Вт" }
+private func wattAxis(_ v: Double) -> String { fmtNumber(v, digits: 0) + tr(" W", " Вт") }
 
 private let pctScale = ChartScale.fixed(0...100, ticks: [0, 25, 50, 75, 100])
 private let tempScale = ChartScale.fixed(20...110, ticks: [25, 50, 75, 100])
@@ -32,7 +32,7 @@ struct ThermalBanner: View {
             HStack(spacing: 12) {
                 Image(systemName: severity.icon).font(.title).foregroundStyle(severity.color)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Тепловое состояние: \(thermalTitle(s.thermalLevel))")
+                    Text(tr("Thermal state: \(thermalTitle(s.thermalLevel))", "Тепловое состояние: \(thermalTitle(s.thermalLevel))"))
                         .font(.headline).foregroundStyle(Palette.ink)
                     Text(thermalDetail(s.thermalLevel)).font(.callout).foregroundStyle(Palette.ink2)
                 }
@@ -46,15 +46,15 @@ struct ThermalBanner: View {
     }
 
     private func coolingLine(_ s: Snapshot) -> String {
-        if s.fans.isEmpty { return "Пассивное охлаждение · вентилятора нет" }
-        return s.fans.map { "Вентилятор \($0.id + 1): \(Int($0.rpm)) об/мин" }.joined(separator: " · ")
+        if s.fans.isEmpty { return tr("Passive cooling · no fan", "Пассивное охлаждение · вентилятора нет") }
+        return s.fans.map { tr("Fan \($0.id + 1): \(Int($0.rpm)) rpm", "Вентилятор \($0.id + 1): \(Int($0.rpm)) об/мин") }.joined(separator: " · ")
     }
 
     private func modeLine(_ s: Snapshot) -> String {
-        var parts: [String] = [s.lowPower ? "Энергосбережение включено" : "Полная мощность"]
+        var parts: [String] = [s.lowPower ? tr("Low Power Mode on", "Энергосбережение включено") : tr("Full performance", "Полная мощность")]
         let slowed = model.processes.throttledCount
-        if slowed > 0 { parts.append("замедлено процессов: \(slowed)") }
-        if model.settings.autoCool { parts.append("автоохлаждение с \(Int(model.settings.coolThreshold))°") }
+        if slowed > 0 { parts.append(tr("slowed processes: \(slowed)", "замедлено процессов: \(slowed)")) }
+        if model.settings.autoCool { parts.append(tr("auto-cooling from \(Int(model.settings.coolThreshold))°", "автоохлаждение с \(Int(model.settings.coolThreshold))°")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -63,10 +63,10 @@ struct WindowPicker: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        Picker("Период", selection: $model.settings.windowMinutes) {
-            Text("1 мин").tag(1)
-            Text("5 мин").tag(5)
-            Text("15 мин").tag(15)
+        Picker(tr("Period", "Период"), selection: $model.settings.windowMinutes) {
+            Text(tr("1 min", "1 мин")).tag(1)
+            Text(tr("5 min", "5 мин")).tag(5)
+            Text(tr("15 min", "15 мин")).tag(15)
         }
         .pickerStyle(.segmented)
         .labelsHidden()
@@ -85,11 +85,11 @@ struct OverviewView: View {
             ThermalBanner()
             LazyVGrid(columns: tiles, spacing: 12) {
                 tempTile(s)
-                StatTile(label: "Процессор", value: fmtPct(s.cpuTotal),
+                StatTile(label: tr("CPU", "Процессор"), value: fmtPct(s.cpuTotal),
                          detail: "\(model.topology.pName) \(fmtPct(s.cpuP)) · \(model.topology.eName) \(fmtPct(s.cpuE))",
                          meter: s.cpuTotal)
-                StatTile(label: "Мощность системы", value: fmtWatts(s.powerSystem),
-                         detail: "чип \(fmtWatts(s.powerSoC)) · GPU \(fmtWatts(s.powerGPU))")
+                StatTile(label: tr("System power", "Мощность системы"), value: fmtWatts(s.powerSystem),
+                         detail: tr("chip \(fmtWatts(s.powerSoC)) · GPU \(fmtWatts(s.powerGPU))", "чип \(fmtWatts(s.powerSoC)) · GPU \(fmtWatts(s.powerGPU))"))
                 memoryTile(s)
                 StatTile(label: "GPU", value: fmtPct(s.gpu.utilization ?? s.gpuActive ?? 0),
                          detail: "\(fmtWatts(s.powerGPU)) · \(fmtTemp(s.tempGPU))",
@@ -97,23 +97,23 @@ struct OverviewView: View {
                 batteryTile(s)
             }
             HStack {
-                Text("История").font(.title3.weight(.semibold)).foregroundStyle(Palette.ink)
+                Text(tr("History", "История")).font(.title3.weight(.semibold)).foregroundStyle(Palette.ink)
                 Spacer()
                 WindowPicker()
             }
             LazyVGrid(columns: charts, spacing: 12) {
-                HistoryChart(title: "Температура", points: model.chart,
+                HistoryChart(title: tr("Temperature", "Температура"), points: model.chart,
                              series: [ChartSeries(name: "CPU", color: pColor, metric: .tempCPU),
                                       ChartSeries(name: "GPU", color: gpuColor, metric: .tempGPU)],
                              window: model.window, scale: tempScale, format: tempAxis)
-                HistoryChart(title: "Нагрузка CPU", points: model.chart,
+                HistoryChart(title: tr("CPU load", "Нагрузка CPU"), points: model.chart,
                              series: [ChartSeries(name: model.topology.pName, color: pColor, metric: .cpuP),
                                       ChartSeries(name: model.topology.eName, color: eColor, metric: .cpuE)],
                              window: model.window, scale: pctScale, format: pctAxis)
-                HistoryChart(title: "Мощность системы", points: model.chart,
-                             series: [ChartSeries(name: "Система", color: pColor, metric: .powerSystem)],
+                HistoryChart(title: tr("System power", "Мощность системы"), points: model.chart,
+                             series: [ChartSeries(name: tr("System", "Система"), color: pColor, metric: .powerSystem)],
                              window: model.window, scale: .decimal(minimumTop: 10), format: wattAxis)
-                HistoryChart(title: "Нагрузка GPU", points: model.chart,
+                HistoryChart(title: tr("GPU load", "Нагрузка GPU"), points: model.chart,
                              series: [ChartSeries(name: "GPU", color: gpuColor, metric: .gpu)],
                              window: model.window, scale: pctScale, format: pctAxis)
             }
@@ -123,34 +123,34 @@ struct OverviewView: View {
 
     private func tempTile(_ s: Snapshot) -> StatTile {
         let t = s.tempSoC
-        return StatTile(label: "Температура чипа", value: fmtTemp(t),
-                        detail: "CPU \(fmtTemp(s.tempCPU)) · GPU \(fmtTemp(s.tempGPU)) · батарея \(fmtTemp(s.tempBattery))",
+        return StatTile(label: tr("Chip temperature", "Температура чипа"), value: fmtTemp(t),
+                        detail: tr("CPU \(fmtTemp(s.tempCPU)) · GPU \(fmtTemp(s.tempGPU)) · battery \(fmtTemp(s.tempBattery))", "CPU \(fmtTemp(s.tempCPU)) · GPU \(fmtTemp(s.tempGPU)) · батарея \(fmtTemp(s.tempBattery))"),
                         badge: t.map { (tempSeverity($0), tempLabel($0)) },
                         meter: t.map(tempFraction), meterColor: t.map { tempSeverity($0).color } ?? Palette.blue)
     }
 
     private func memoryTile(_ s: Snapshot) -> StatTile {
-        let badge: (Severity, String) = s.mem.pressure >= 4 ? (.critical, "Не хватает")
-            : s.mem.pressure >= 2 ? (.warning, "Давление") : (.good, "Норма")
-        return StatTile(label: "Память", value: fmtBytes(s.mem.used),
-                        detail: "из \(fmtBytes(s.mem.total)) · своп \(fmtBytes(s.mem.swapUsed))",
+        let badge: (Severity, String) = s.mem.pressure >= 4 ? (.critical, tr("Low", "Не хватает"))
+            : s.mem.pressure >= 2 ? (.warning, tr("Pressure", "Давление")) : (.good, tr("Normal", "Норма"))
+        return StatTile(label: tr("Memory", "Память"), value: fmtBytes(s.mem.used),
+                        detail: tr("of \(fmtBytes(s.mem.total)) · swap \(fmtBytes(s.mem.swapUsed))", "из \(fmtBytes(s.mem.total)) · своп \(fmtBytes(s.mem.swapUsed))"),
                         badge: badge, meter: s.mem.usedFraction)
     }
 
     private func batteryTile(_ s: Snapshot) -> StatTile {
-        guard let b = s.battery else { return StatTile(label: "Батарея", value: "—") }
+        guard let b = s.battery else { return StatTile(label: tr("Battery", "Батарея"), value: "—") }
         var detail: String
         if b.charging {
-            detail = "Заряжается" + (b.minutesLeft.map { " · до полного \(fmtMinutes($0))" } ?? "")
+            detail = tr("Charging", "Заряжается") + (b.minutesLeft.map { tr(" · full in \(fmtMinutes($0))", " · до полного \(fmtMinutes($0))") } ?? "")
         } else if b.external {
-            detail = b.full ? "От адаптера · заряжена" : "От адаптера · не заряжается"
+            detail = b.full ? tr("On adapter · charged", "От адаптера · заряжена") : tr("On adapter · not charging", "От адаптера · не заряжается")
         } else {
-            detail = "Разряд \(fmtWatts(b.watts))" + (b.minutesLeft.map { " · ещё \(fmtMinutes($0))" } ?? "")
+            detail = tr("Draining \(fmtWatts(b.watts))", "Разряд \(fmtWatts(b.watts))") + (b.minutesLeft.map { tr(" · \(fmtMinutes($0)) left", " · ещё \(fmtMinutes($0))") } ?? "")
         }
-        if s.lowPower { detail += " · экономия" }
+        if s.lowPower { detail += tr(" · low power", " · экономия") }
         let low = b.percent <= 20 && !b.external
-        return StatTile(label: "Батарея", value: "\(b.percent)%", detail: detail,
-                        badge: low ? (.warning, "Мало заряда") : nil,
+        return StatTile(label: tr("Battery", "Батарея"), value: "\(b.percent)%", detail: detail,
+                        badge: low ? (.warning, tr("Low battery", "Мало заряда")) : nil,
                         meter: Double(b.percent) / 100, meterColor: low ? Palette.warning : Palette.blue)
     }
 }
@@ -163,20 +163,20 @@ struct TopProcessesCard: View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    CardTitle("Что нагружает процессор")
+                    CardTitle(tr("What's using the CPU", "Что нагружает процессор"))
                     Spacer()
-                    Button("Все процессы") { model.page = .processes }
+                    Button(tr("All processes", "Все процессы")) { model.page = .processes }
                         .buttonStyle(.link)
                 }
                 if top.isEmpty {
-                    Text("Собираю данные…").font(.callout).foregroundStyle(Palette.muted)
+                    Text(tr("Collecting data…", "Собираю данные…")).font(.callout).foregroundStyle(Palette.muted)
                 }
                 ForEach(top) { row in
                     HStack(spacing: 8) {
                         ProcIcon(pid: row.mainPid)
                         Text(row.name).foregroundStyle(Palette.ink).lineLimit(1)
                         if row.throttled {
-                            Text("замедлен").font(.caption).foregroundStyle(Palette.muted)
+                            Text(tr("slowed", "замедлен")).font(.caption).foregroundStyle(Palette.muted)
                         }
                         Spacer(minLength: 8)
                         Meter(value: row.cpu / 100 / Double(max(1, model.topology.isP.count)) * 4).frame(width: 120)
@@ -187,7 +187,7 @@ struct TopProcessesCard: View {
                     }
                     .font(.callout)
                 }
-                Text("100% — одно ядро целиком. Полоса заполняется на 250%.")
+                Text(tr("100% is one full core. The bar fills up at 250%.", "100% — одно ядро целиком. Полоса заполняется на 250%."))
                     .font(.caption).foregroundStyle(Palette.muted)
             }
         }
@@ -227,17 +227,17 @@ struct ClusterCard: View {
                     Text(fmtPct(usage)).font(.title2.weight(.semibold)).foregroundStyle(Palette.ink)
                 }
                 HStack(spacing: 18) {
-                    fact("Частота сейчас", freq.map { fmtFreq($0) } ?? "простой")
-                    fact("Максимум", fmtFreq(maxFreq))
-                    fact("Температура", fmtTemp(temp))
+                    fact(tr("Frequency now", "Частота сейчас"), freq.map { fmtFreq($0) } ?? tr("idle", "простой"))
+                    fact(tr("Maximum", "Максимум"), fmtFreq(maxFreq))
+                    fact(tr("Temperature", "Температура"), fmtTemp(temp))
                 }
                 VStack(spacing: 6) {
                     ForEach(cores) { core in
                         HStack(spacing: 8) {
-                            Text("Ядро \(core.id + 1)").foregroundStyle(Palette.ink2).frame(width: 58, alignment: .leading)
+                            Text(tr("Core \(core.id + 1)", "Ядро \(core.id + 1)")).foregroundStyle(Palette.ink2).frame(width: 58, alignment: .leading)
                             Meter(value: core.usage, color: color, height: 8)
                             Text(fmtPct(core.usage)).foregroundStyle(Palette.ink).frame(width: 40, alignment: .trailing)
-                            Text(core.mhz.map { fmtFreq($0) } ?? "простой")
+                            Text(core.mhz.map { fmtFreq($0) } ?? tr("idle", "простой"))
                                 .foregroundStyle(Palette.muted).frame(width: 72, alignment: .trailing)
                         }
                         .font(.caption)
@@ -268,22 +268,22 @@ struct CPUView: View {
             Text("\(model.topology.chip) · \(model.topology.pCount) \(model.topology.pName) + \(model.topology.eCount) \(model.topology.eName)")
                 .font(.callout).foregroundStyle(Palette.ink2)
             HStack(alignment: .top, spacing: 12) {
-                ClusterCard(title: "\(model.topology.pName)-ядра", cores: s.cores.filter(\.isP), usage: s.cpuP,
+                ClusterCard(title: tr("\(model.topology.pName) cores", "\(model.topology.pName)-ядра"), cores: s.cores.filter(\.isP), usage: s.cpuP,
                             freq: s.freqP, maxFreq: s.maxFreqP, temp: hottest(.cpuP), color: pColor)
-                ClusterCard(title: "\(model.topology.eName)-ядра", cores: s.cores.filter { !$0.isP }, usage: s.cpuE,
+                ClusterCard(title: tr("\(model.topology.eName) cores", "\(model.topology.eName)-ядра"), cores: s.cores.filter { !$0.isP }, usage: s.cpuE,
                             freq: s.freqE, maxFreq: s.maxFreqE, temp: hottest(.cpuE), color: eColor)
             }
             HStack {
                 Spacer()
                 WindowPicker()
             }
-            HistoryChart(title: "Нагрузка по кластерам", points: model.chart,
+            HistoryChart(title: tr("Load by cluster", "Нагрузка по кластерам"), points: model.chart,
                          series: [ChartSeries(name: model.topology.pName, color: pColor, metric: .cpuP),
                                   ChartSeries(name: model.topology.eName, color: eColor, metric: .cpuE)],
                          window: model.window, scale: pctScale, format: pctAxis, height: 170)
             HStack(alignment: .top, spacing: 12) {
                 gpuCard(s)
-                HistoryChart(title: "Нагрузка GPU", points: model.chart,
+                HistoryChart(title: tr("GPU load", "Нагрузка GPU"), points: model.chart,
                              series: [ChartSeries(name: "GPU", color: gpuColor, metric: .gpu)],
                              window: model.window, scale: pctScale, format: pctAxis)
             }
@@ -301,12 +301,12 @@ struct CPUView: View {
                     Text(fmtPct(load)).font(.title2.weight(.semibold)).foregroundStyle(Palette.ink)
                 }
                 Meter(value: load, color: gpuColor, height: 8)
-                KeyValue("Рендеринг", s.gpu.renderer.map(fmtPct) ?? "—")
-                KeyValue("Тайлер", s.gpu.tiler.map(fmtPct) ?? "—")
-                KeyValue("Мощность", fmtWatts(s.powerGPU))
-                KeyValue("Температура", fmtTemp(s.tempGPU))
-                KeyValue("Память в работе", fmtBytes(s.gpu.memInUse))
-                KeyValue("Выделено памяти", fmtBytes(s.gpu.memAllocated))
+                KeyValue(tr("Renderer", "Рендеринг"), s.gpu.renderer.map(fmtPct) ?? "—")
+                KeyValue(tr("Tiler", "Тайлер"), s.gpu.tiler.map(fmtPct) ?? "—")
+                KeyValue(tr("Power", "Мощность"), fmtWatts(s.powerGPU))
+                KeyValue(tr("Temperature", "Температура"), fmtTemp(s.tempGPU))
+                KeyValue(tr("Memory in use", "Память в работе"), fmtBytes(s.gpu.memInUse))
+                KeyValue(tr("Memory allocated", "Выделено памяти"), fmtBytes(s.gpu.memAllocated))
             }
         }
     }
@@ -316,17 +316,17 @@ struct CPUView: View {
 
 private func groupTitle(_ group: SensorGroup, _ topology: CPUTopology) -> String {
     switch group {
-    case .cpuP: return "CPU · \(topology.pName)-ядра"
-    case .cpuE: return "CPU · \(topology.eName)-ядра"
+    case .cpuP: return tr("CPU · \(topology.pName) cores", "CPU · \(topology.pName)-ядра")
+    case .cpuE: return tr("CPU · \(topology.eName) cores", "CPU · \(topology.eName)-ядра")
     case .gpu: return "GPU"
-    case .soc: return "Чип: остальные зоны кристалла"
-    case .battery: return "Батарея"
+    case .soc: return tr("Chip: other die areas", "Чип: остальные зоны кристалла")
+    case .battery: return tr("Battery", "Батарея")
     case .ssd: return "SSD"
     case .wifi: return "Wi‑Fi"
-    case .chassis: return "Корпус"
-    case .pmu: return "Контроллеры питания"
-    case .model: return "Термомодель macOS (расчётные значения)"
-    case .other: return "Прочие датчики"
+    case .chassis: return tr("Chassis", "Корпус")
+    case .pmu: return tr("Power controllers", "Контроллеры питания")
+    case .model: return tr("macOS thermal model (estimated)", "Термомодель macOS (расчётные значения)")
+    case .other: return tr("Other sensors", "Прочие датчики")
     }
 }
 
@@ -368,7 +368,7 @@ struct SensorGroupCard: View {
                         CardTitle(title)
                         Text("\(readings.count)").font(.caption).foregroundStyle(Palette.muted)
                         Spacer(minLength: 8)
-                        Text("средняя \(fmtTemp(mean)) · макс. \(fmtTemp(hottest))")
+                        Text(tr("avg \(fmtTemp(mean)) · max \(fmtTemp(hottest))", "средняя \(fmtTemp(mean)) · макс. \(fmtTemp(hottest))"))
                             .font(.callout).foregroundStyle(Palette.ink2).monospacedDigit()
                         StatusBadge(severity: tempSeverity(hottest), label: tempLabel(hottest))
                     }
@@ -390,7 +390,7 @@ struct SensorsView: View {
     @Local private var collapsed: Set<SensorGroup> = [.soc, .pmu, .model, .other]
 
     private static let namedRails: [(String, String)] = [
-        ("PSTR", "Вся система"), ("PHPS", "Чип (оценка)"), ("PDTR", "Вход от адаптера"), ("PPBR", "Батарея"),
+        ("PSTR", tr("Whole system", "Вся система")), ("PHPS", tr("Chip (estimate)", "Чип (оценка)")), ("PDTR", tr("Adapter input", "Вход от адаптера")), ("PPBR", tr("Battery", "Батарея")),
     ]
 
     var body: some View {
@@ -398,13 +398,13 @@ struct SensorsView: View {
         let byGroup = Dictionary(grouping: s.temps, by: \.group)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Датчиков температуры: \(s.temps.count). Диапазон под значением — минимум и максимум с запуска монитора.")
+                Text(tr("Temperature sensors: \(s.temps.count). The range under each value is the min and max since the monitor started.", "Датчиков температуры: \(s.temps.count). Диапазон под значением — минимум и максимум с запуска монитора."))
                     .font(.callout).foregroundStyle(Palette.ink2)
                 Spacer()
-                Button("Сбросить мин./макс.") { model.resetExtremes() }
+                Button(tr("Reset Min/Max", "Сбросить мин./макс.")) { model.resetExtremes() }
             }
             if s.temps.isEmpty {
-                Card { Text("Датчики SMC недоступны или ещё опрашиваются…").foregroundStyle(Palette.muted) }
+                Card { Text(tr("SMC sensors are unavailable or still being read…", "Датчики SMC недоступны или ещё опрашиваются…")).foregroundStyle(Palette.muted) }
             }
             ForEach(SensorGroup.allCases) { group in
                 if let readings = byGroup[group] {
@@ -422,13 +422,13 @@ struct SensorsView: View {
     private func fansCard(_ s: Snapshot) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 6) {
-                CardTitle("Вентиляторы")
+                CardTitle(tr("Fans", "Вентиляторы"))
                 if s.fans.isEmpty {
-                    Text("У этого Mac нет вентиляторов: чип охлаждается пассивно, через корпус. Обороты настраивать нечем — нагрев регулируется нагрузкой, см. раздел «Управление».")
+                    Text(tr("This Mac has no fans: the chip is cooled passively through the chassis. There is no fan speed to tune — heat is managed through load, see Controls.", "У этого Mac нет вентиляторов: чип охлаждается пассивно, через корпус. Обороты настраивать нечем — нагрев регулируется нагрузкой, см. раздел «Управление»."))
                         .font(.callout).foregroundStyle(Palette.ink2)
                 }
                 ForEach(s.fans) { fan in
-                    KeyValue("Вентилятор \(fan.id + 1)", "\(Int(fan.rpm)) об/мин (\(Int(fan.min))–\(Int(fan.max)))")
+                    KeyValue(tr("Fan \(fan.id + 1)", "Вентилятор \(fan.id + 1)"), tr("\(Int(fan.rpm)) rpm (\(Int(fan.min))–\(Int(fan.max)))", "\(Int(fan.rpm)) об/мин (\(Int(fan.min))–\(Int(fan.max)))"))
                 }
             }
         }
@@ -439,20 +439,20 @@ struct SensorsView: View {
         let rest = s.rails.filter { !named.contains($0.key) && abs($0.watts) >= 0.01 }.sorted { $0.watts > $1.watts }
         return Card {
             VStack(alignment: .leading, spacing: 10) {
-                CardTitle("Мощность по шинам питания")
+                CardTitle(tr("Power by rail", "Мощность по шинам питания"))
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 24)], spacing: 6) {
                     ForEach(SensorsView.namedRails, id: \.0) { key, label in
                         KeyValue(label, fmtWatts(s.rails.first { $0.key == key }?.watts))
                     }
                 }
                 Divider()
-                Text("Остальные шины — назначение ключей Apple не документирует").font(.caption).foregroundStyle(Palette.muted)
+                Text(tr("Other rails — Apple doesn't document what these keys mean", "Остальные шины — назначение ключей Apple не документирует")).font(.caption).foregroundStyle(Palette.muted)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 16)], spacing: 6) {
                     ForEach(rest) { rail in
                         HStack {
                             Text(rail.key).font(.caption.monospaced()).foregroundStyle(Palette.ink2)
                             Spacer(minLength: 4)
-                            Text(fmtNumber(rail.watts, digits: 2) + " Вт")
+                            Text(fmtNumber(rail.watts, digits: 2) + tr(" W", " Вт"))
                                 .font(.caption).foregroundStyle(Palette.ink).monospacedDigit()
                         }
                     }
@@ -496,30 +496,30 @@ struct MemoryView: View {
                 Spacer()
                 WindowPicker()
             }
-            HistoryChart(title: "Занято памяти", points: model.chart,
-                         series: [ChartSeries(name: "Память", color: Palette.blue, metric: .memUsed)],
+            HistoryChart(title: tr("Memory used", "Занято памяти"), points: model.chart,
+                         series: [ChartSeries(name: tr("Memory", "Память"), color: Palette.blue, metric: .memUsed)],
                          window: model.window, scale: memoryScale(s.mem.total),
-                         format: { fmtNumber($0, digits: 0) + " ГБ" })
+                         format: { fmtNumber($0, digits: 0) + tr(" GB", " ГБ") })
             HStack(alignment: .top, spacing: 12) {
                 diskCard(s)
-                HistoryChart(title: "Диск", points: model.chart,
-                             series: [ChartSeries(name: "Чтение", color: Palette.blue, metric: .diskRead),
-                                      ChartSeries(name: "Запись", color: Palette.orange, metric: .diskWrite)],
+                HistoryChart(title: tr("Disk", "Диск"), points: model.chart,
+                             series: [ChartSeries(name: tr("Read", "Чтение"), color: Palette.blue, metric: .diskRead),
+                                      ChartSeries(name: tr("Write", "Запись"), color: Palette.orange, metric: .diskWrite)],
                              window: model.window, scale: .binary(minimumTop: 1_048_576), format: fmtRate)
             }
             HStack(alignment: .top, spacing: 12) {
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        CardTitle("Сеть")
-                        KeyValue("Загрузка", fmtRate(s.net.inRate))
-                        KeyValue("Отдача", fmtRate(s.net.outRate))
-                        KeyValue("Принято с запуска монитора", fmtBytes(s.net.totalIn))
-                        KeyValue("Отправлено с запуска монитора", fmtBytes(s.net.totalOut))
+                        CardTitle(tr("Network", "Сеть"))
+                        KeyValue(tr("Download", "Загрузка"), fmtRate(s.net.inRate))
+                        KeyValue(tr("Upload", "Отдача"), fmtRate(s.net.outRate))
+                        KeyValue(tr("Received since launch", "Принято с запуска монитора"), fmtBytes(s.net.totalIn))
+                        KeyValue(tr("Sent since launch", "Отправлено с запуска монитора"), fmtBytes(s.net.totalOut))
                     }
                 }
-                HistoryChart(title: "Сеть", points: model.chart,
-                             series: [ChartSeries(name: "Загрузка", color: Palette.blue, metric: .netIn),
-                                      ChartSeries(name: "Отдача", color: Palette.orange, metric: .netOut)],
+                HistoryChart(title: tr("Network", "Сеть"), points: model.chart,
+                             series: [ChartSeries(name: tr("Download", "Загрузка"), color: Palette.blue, metric: .netIn),
+                                      ChartSeries(name: tr("Upload", "Отдача"), color: Palette.orange, metric: .netOut)],
                              window: model.window, scale: .binary(minimumTop: 131_072), format: fmtRate)
             }
         }
@@ -528,21 +528,21 @@ struct MemoryView: View {
     private func memoryCard(_ m: MemSample) -> some View {
         let total = Double(max(1, m.total))
         let parts: [(String, UInt64, Color)] = [
-            ("Приложения", m.app, Palette.blue), ("Системная (wired)", m.wired, Palette.orange),
-            ("Сжатая", m.compressed, Palette.aqua), ("Кэш файлов", m.cached, Palette.axis),
+            (tr("Apps", "Приложения"), m.app, Palette.blue), (tr("Wired", "Системная (wired)"), m.wired, Palette.orange),
+            (tr("Compressed", "Сжатая"), m.compressed, Palette.aqua), (tr("File cache", "Кэш файлов"), m.cached, Palette.axis),
         ]
-        let pressure: (Severity, String) = m.pressure >= 4 ? (.critical, "Памяти не хватает")
-            : m.pressure >= 2 ? (.warning, "Повышенное давление") : (.good, "Давление в норме")
+        let pressure: (Severity, String) = m.pressure >= 4 ? (.critical, tr("Low memory", "Памяти не хватает"))
+            : m.pressure >= 2 ? (.warning, tr("Elevated pressure", "Повышенное давление")) : (.good, tr("Pressure normal", "Давление в норме"))
         return Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
-                    CardTitle("Память")
+                    CardTitle(tr("Memory", "Память"))
                     Spacer()
                     StatusBadge(severity: pressure.0, label: pressure.1)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(fmtBytes(m.used)).font(.system(size: 30, weight: .semibold)).foregroundStyle(Palette.ink)
-                    Text("занято из \(fmtBytes(m.total))").font(.callout).foregroundStyle(Palette.ink2)
+                    Text(tr("used of \(fmtBytes(m.total))", "занято из \(fmtBytes(m.total))")).font(.callout).foregroundStyle(Palette.ink2)
                 }
                 SegmentBar(segments: parts.map { ($0.2, Double($0.1) / total) })
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 20)], alignment: .leading, spacing: 6) {
@@ -557,14 +557,14 @@ struct MemoryView: View {
                     }
                     HStack(spacing: 6) {
                         RoundedRectangle(cornerRadius: 2).fill(Palette.grid).frame(width: 10, height: 10)
-                        Text("Свободно").foregroundStyle(Palette.ink2)
+                        Text(tr("Free", "Свободно")).foregroundStyle(Palette.ink2)
                         Spacer(minLength: 4)
                         Text(fmtBytes(m.free)).foregroundStyle(Palette.ink).monospacedDigit()
                     }
                     .font(.callout)
                 }
                 Divider()
-                KeyValue("Файл подкачки (своп)", m.swapTotal > 0 ? "\(fmtBytes(m.swapUsed)) из \(fmtBytes(m.swapTotal))" : "не используется")
+                KeyValue(tr("Swap", "Файл подкачки (своп)"), m.swapTotal > 0 ? tr("\(fmtBytes(m.swapUsed)) of \(fmtBytes(m.swapTotal))", "\(fmtBytes(m.swapUsed)) из \(fmtBytes(m.swapTotal))") : tr("not in use", "не используется"))
             }
         }
     }
@@ -575,15 +575,15 @@ struct MemoryView: View {
         return Card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
-                    CardTitle("Накопитель")
+                    CardTitle(tr("Storage", "Накопитель"))
                     Spacer()
-                    if tight { StatusBadge(severity: .warning, label: "Мало места") }
+                    if tight { StatusBadge(severity: .warning, label: tr("Low space", "Мало места")) }
                 }
                 Meter(value: fraction, color: tight ? Palette.warning : Palette.blue, height: 8)
-                KeyValue("Свободно", "\(fmtBytes(s.disk.available)) из \(fmtBytes(s.disk.total))")
-                KeyValue("Чтение", fmtRate(s.disk.readRate))
-                KeyValue("Запись", fmtRate(s.disk.writeRate))
-                KeyValue("Температура SSD", fmtTemp(s.tempSSD))
+                KeyValue(tr("Free", "Свободно"), tr("\(fmtBytes(s.disk.available)) of \(fmtBytes(s.disk.total))", "\(fmtBytes(s.disk.available)) из \(fmtBytes(s.disk.total))"))
+                KeyValue(tr("Read", "Чтение"), fmtRate(s.disk.readRate))
+                KeyValue(tr("Write", "Запись"), fmtRate(s.disk.writeRate))
+                KeyValue(tr("SSD temperature", "Температура SSD"), fmtTemp(s.tempSSD))
             }
         }
     }
@@ -605,8 +605,8 @@ struct PowerView: View {
                 Spacer()
                 WindowPicker()
             }
-            HistoryChart(title: "Мощность всей системы", points: model.chart,
-                         series: [ChartSeries(name: "Система", color: Palette.blue, metric: .powerSystem)],
+            HistoryChart(title: tr("Whole-system power", "Мощность всей системы"), points: model.chart,
+                         series: [ChartSeries(name: tr("System", "Система"), color: Palette.blue, metric: .powerSystem)],
                          window: model.window, scale: .decimal(minimumTop: 10), format: wattAxis, height: 180)
         }
     }
@@ -614,7 +614,7 @@ struct PowerView: View {
     private func batteryCard(_ s: Snapshot) -> some View {
         Card {
             VStack(alignment: .leading, spacing: 8) {
-                CardTitle("Батарея")
+                CardTitle(tr("Battery", "Батарея"))
                 if let b = s.battery {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("\(b.percent)%").font(.system(size: 30, weight: .semibold)).foregroundStyle(Palette.ink)
@@ -622,37 +622,37 @@ struct PowerView: View {
                     }
                     Meter(value: Double(b.percent) / 100, height: 8)
                     if let minutes = b.minutesLeft {
-                        KeyValue(b.charging ? "До полного заряда" : "Осталось", fmtMinutes(minutes))
+                        KeyValue(b.charging ? tr("Until full", "До полного заряда") : tr("Remaining", "Осталось"), fmtMinutes(minutes))
                     }
-                    KeyValue(b.amps < 0 ? "Разряд" : "Заряд", fmtWatts(b.watts))
-                    KeyValue("Напряжение", fmtNumber(b.volts, digits: 2) + " В")
-                    KeyValue("Ток", fmtNumber(b.amps, digits: 2) + " А")
-                    KeyValue("Температура", fmtTemp(s.tempBattery))
+                    KeyValue(b.amps < 0 ? tr("Discharge", "Разряд") : tr("Charge", "Заряд"), fmtWatts(b.watts))
+                    KeyValue(tr("Voltage", "Напряжение"), fmtNumber(b.volts, digits: 2) + tr(" V", " В"))
+                    KeyValue(tr("Current", "Ток"), fmtNumber(b.amps, digits: 2) + tr(" A", " А"))
+                    KeyValue(tr("Temperature", "Температура"), fmtTemp(s.tempBattery))
                     Divider()
-                    KeyValue("Здоровье", b.health.map(fmtPct) ?? "—")
-                    KeyValue("Ёмкость", "\(b.fullMah) из \(b.designMah) мА·ч")
-                    KeyValue("Циклы", b.designCycles > 0 ? "\(b.cycles) из \(b.designCycles)" : "\(b.cycles)")
+                    KeyValue(tr("Health", "Здоровье"), b.health.map(fmtPct) ?? "—")
+                    KeyValue(tr("Capacity", "Ёмкость"), tr("\(b.fullMah) of \(b.designMah) mAh", "\(b.fullMah) из \(b.designMah) мА·ч"))
+                    KeyValue(tr("Cycles", "Циклы"), b.designCycles > 0 ? tr("\(b.cycles) of \(b.designCycles)", "\(b.cycles) из \(b.designCycles)") : "\(b.cycles)")
                 } else {
-                    Text("Батарея не найдена.").foregroundStyle(Palette.muted)
+                    Text(tr("No battery found.", "Батарея не найдена.")).foregroundStyle(Palette.muted)
                 }
             }
         }
     }
 
     private func stateText(_ b: BatterySample) -> String {
-        if b.charging { return "заряжается" }
-        if b.external { return b.full ? "заряжена, питание от адаптера" : "питание от адаптера" }
-        return "работа от батареи"
+        if b.charging { return tr("charging", "заряжается") }
+        if b.external { return b.full ? tr("charged, on adapter", "заряжена, питание от адаптера") : tr("on adapter", "питание от адаптера") }
+        return tr("on battery", "работа от батареи")
     }
 
     private func flowCard(_ s: Snapshot) -> some View {
         let system = max(0.1, s.powerSystem ?? 0.1)
         let rows: [(String, Double?)] = [
-            ("Вся система", s.powerSystem), ("Чип (оценка)", s.powerSoC), ("GPU", s.powerGPU),
+            (tr("Whole system", "Вся система"), s.powerSystem), (tr("Chip (estimate)", "Чип (оценка)"), s.powerSoC), ("GPU", s.powerGPU),
         ]
         return Card {
             VStack(alignment: .leading, spacing: 10) {
-                CardTitle("Куда уходит энергия")
+                CardTitle(tr("Where the power goes", "Куда уходит энергия"))
                 ForEach(rows, id: \.0) { name, watts in
                     VStack(alignment: .leading, spacing: 3) {
                         KeyValue(name, fmtWatts(watts))
@@ -660,18 +660,18 @@ struct PowerView: View {
                     }
                 }
                 Divider()
-                KeyValue("Вход от адаптера", fmtWatts(s.powerAdapter))
-                KeyValue("Адаптер", adapterText(s.battery))
-                KeyValue("Режим энергосбережения", s.lowPower ? "включён" : "выключен")
-                Button("Настроить режимы") { model.page = .controls }
+                KeyValue(tr("Adapter input", "Вход от адаптера"), fmtWatts(s.powerAdapter))
+                KeyValue(tr("Adapter", "Адаптер"), adapterText(s.battery))
+                KeyValue(tr("Low Power Mode", "Режим энергосбережения"), s.lowPower ? tr("on", "включён") : tr("off", "выключен"))
+                Button(tr("Configure Modes", "Настроить режимы")) { model.page = .controls }
                     .buttonStyle(.link)
             }
         }
     }
 
     private func adapterText(_ b: BatterySample?) -> String {
-        guard let b, b.external else { return "не подключён" }
-        if let watts = b.adapterWatts { return "\(watts) Вт" + (b.adapterName.map { " · \($0)" } ?? "") }
-        return "подключён"
+        guard let b, b.external else { return tr("not connected", "не подключён") }
+        if let watts = b.adapterWatts { return tr("\(watts) W", "\(watts) Вт") + (b.adapterName.map { " · \($0)" } ?? "") }
+        return tr("connected", "подключён")
     }
 }

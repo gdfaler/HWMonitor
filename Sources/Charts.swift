@@ -86,7 +86,7 @@ struct HistoryChart: View {
             if series.count == 1, let only = series.first {
                 ForEach(points) { p in
                     if let v = p[only.metric] {
-                        AreaMark(x: .value("Время", p.t), y: .value(only.name, v))
+                        AreaMark(x: .value(tr("Time", "Время"), p.t), y: .value(only.name, v))
                             .foregroundStyle(only.color.opacity(0.10))
                     }
                 }
@@ -94,22 +94,22 @@ struct HistoryChart: View {
             ForEach(series) { s in
                 ForEach(points) { p in
                     if let v = p[s.metric] {
-                        LineMark(x: .value("Время", p.t), y: .value(s.name, v), series: .value("Ряд", s.name))
+                        LineMark(x: .value(tr("Time", "Время"), p.t), y: .value(s.name, v), series: .value(tr("Series", "Ряд"), s.name))
                             .foregroundStyle(s.color)
                             .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                     }
                 }
             }
             if let h = hovered {
-                RuleMark(x: .value("Время", h.t))
+                RuleMark(x: .value(tr("Time", "Время"), h.t))
                     .foregroundStyle(Palette.axis)
                     .lineStyle(StrokeStyle(lineWidth: 1))
                 ForEach(series) { s in
                     if let v = h[s.metric] {
-                        PointMark(x: .value("Время", h.t), y: .value(s.name, v))
+                        PointMark(x: .value(tr("Time", "Время"), h.t), y: .value(s.name, v))
                             .foregroundStyle(Palette.card)
                             .symbolSize(140)
-                        PointMark(x: .value("Время", h.t), y: .value(s.name, v))
+                        PointMark(x: .value(tr("Time", "Время"), h.t), y: .value(s.name, v))
                             .foregroundStyle(s.color)
                             .symbolSize(64)
                     }

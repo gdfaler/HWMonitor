@@ -178,19 +178,19 @@ struct MenuBarView: View {
                 Text(model.topology.chip).font(.caption).foregroundStyle(.secondary)
             }
             VStack(spacing: 7) {
-                line("Температура чипа", fmtTemp(s.tempSoC), s.tempSoC.map { ($0 - 20) / 90 },
+                line(tr("Chip temperature", "Температура чипа"), fmtTemp(s.tempSoC), s.tempSoC.map { ($0 - 20) / 90 },
                      s.tempSoC.map { tempSeverity($0).color } ?? Palette.blue)
-                line("Процессор", fmtPct(s.cpuTotal), s.cpuTotal, Palette.blue)
+                line(tr("CPU", "Процессор"), fmtPct(s.cpuTotal), s.cpuTotal, Palette.blue)
                 line("GPU", fmtPct(s.gpu.utilization ?? s.gpuActive ?? 0), s.gpu.utilization ?? s.gpuActive ?? 0, Palette.aqua)
-                line("Память", fmtBytes(s.mem.used), s.mem.usedFraction, Palette.blue)
-                line("Мощность системы", fmtWatts(s.powerSystem), nil, Palette.blue)
+                line(tr("Memory", "Память"), fmtBytes(s.mem.used), s.mem.usedFraction, Palette.blue)
+                line(tr("System power", "Мощность системы"), fmtWatts(s.powerSystem), nil, Palette.blue)
                 if let b = s.battery {
-                    line("Батарея", "\(b.percent)%" + (b.charging ? " ⚡" : ""), Double(b.percent) / 100, Palette.blue)
+                    line(tr("Battery", "Батарея"), "\(b.percent)%" + (b.charging ? " ⚡" : ""), Double(b.percent) / 100, Palette.blue)
                 }
             }
             Divider()
-            Toggle("Автоохлаждение с \(Int(model.settings.coolThreshold))°", isOn: $model.settings.autoCool)
-            Toggle("Не давать Mac засыпать", isOn: $model.settings.keepAwake)
+            Toggle(tr("Auto-cooling from \(Int(model.settings.coolThreshold))°", "Автоохлаждение с \(Int(model.settings.coolThreshold))°"), isOn: $model.settings.autoCool)
+            Toggle(tr("Keep Mac awake", "Не давать Mac засыпать"), isOn: $model.settings.keepAwake)
             Text(statusLine(s)).font(.caption).foregroundStyle(.secondary)
             let top = model.processes.grouped.sorted { $0.cpu > $1.cpu }.prefix(3)
             if !top.isEmpty {
@@ -207,12 +207,12 @@ struct MenuBarView: View {
             }
             Divider()
             HStack {
-                Button("Открыть монитор") {
+                Button(tr("Open Monitor", "Открыть монитор")) {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()
-                Button("Выйти") { NSApp.terminate(nil) }
+                Button(tr("Quit", "Выйти")) { NSApp.terminate(nil) }
             }
         }
         .padding(14)
@@ -235,8 +235,8 @@ struct MenuBarView: View {
     }
 
     private func statusLine(_ s: Snapshot) -> String {
-        var parts = [s.lowPower ? "Энергосбережение включено" : "Энергосбережение выключено"]
-        if model.processes.throttledCount > 0 { parts.append("замедлено процессов: \(model.processes.throttledCount)") }
+        var parts = [s.lowPower ? tr("Low Power Mode on", "Энергосбережение включено") : tr("Low Power Mode off", "Энергосбережение выключено")]
+        if model.processes.throttledCount > 0 { parts.append(tr("slowed processes: \(model.processes.throttledCount)", "замедлено процессов: \(model.processes.throttledCount)")) }
         return parts.joined(separator: " · ")
     }
 }
