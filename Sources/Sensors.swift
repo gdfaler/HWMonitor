@@ -30,7 +30,7 @@ final class SensorReader {
     private let smc: SMC
     private var temps: [(code: UInt32, key: String, group: SensorGroup)] = []
     private var rails: [(code: UInt32, key: String)] = []
-    private var fanCount = 0
+    private(set) var fanCount: Int?
 
     /// Не температуры, а пороги и флаги термомодели.
     private static let skipped: Set<String> = ["TVmS", "TVMD"]
@@ -52,7 +52,7 @@ final class SensorReader {
             }
         }
         temps.sort { ($0.group.rawValue, $0.key) < ($1.group.rawValue, $1.key) }
-        fanCount = Int(smc.read("FNum") ?? 0)
+        if let n = smc.read("FNum"), (0...10).contains(n) { fanCount = Int(n) }
     }
 
     /// Имена ключей у Apple не документированы; группы проверены нагрузочным тестом на M5.
@@ -87,9 +87,9 @@ final class SensorReader {
     }
 
     func readFans() -> [FanReading] {
-        guard fanCount > 0 else { return [] }
+        guard let fanCount, fanCount > 0 else { return [] }
         return (0..<fanCount).compactMap { i in
-            guard let rpm = smc.read("F\(i)Ac") else { return nil }
+            guard let rpm = smc.read("F\(i)Ac"), rpm.isFinite, (0...100000).contains(rpm) else { return nil }
             return FanReading(id: i, rpm: rpm, min: smc.read("F\(i)Mn") ?? 0, max: smc.read("F\(i)Mx") ?? 0)
         }
     }

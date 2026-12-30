@@ -23,11 +23,6 @@ extension ProcessController {
 
 // MARK: - Режим энергосбережения
 
-struct LowPowerSetting: Equatable {
-    var battery = false
-    var ac = false
-}
-
 enum PowerMode {
     enum Outcome {
         case done
@@ -36,21 +31,18 @@ enum PowerMode {
     }
 
     static func read() -> LowPowerSetting {
-        var result = LowPowerSetting()
-        guard let output = runTool("/usr/bin/pmset", ["-g", "custom"]) else { return result }
-        var section = ""
-        for line in output.split(separator: "\n") {
-            let text = line.trimmingCharacters(in: .whitespaces)
-            if text.hasPrefix("Battery Power") {
-                section = "battery"
-            } else if text.hasPrefix("AC Power") {
-                section = "ac"
-            } else if text.hasPrefix("lowpowermode") {
-                let on = text.hasSuffix("1")
-                if section == "battery" { result.battery = on } else if section == "ac" { result.ac = on }
-            }
+        LowPowerSetting.parse(runTool("/usr/bin/pmset", ["-g", "custom"]) ?? "")
+    }
+
+    static func current() async -> LowPowerSetting {
+        await Task.detached(priority: .utility) { read() }.value
+    }
+
+    @MainActor static func change(from prior: LowPowerSetting, to target: LowPowerSetting) async -> Outcome {
+        await withCheckedContinuation { continuation in
+            set(battery: prior.battery == target.battery ? nil : target.battery,
+                ac: prior.ac == target.ac ? nil : target.ac) { continuation.resume(returning: $0) }
         }
-        return result
     }
 
     /// pmset требует прав администратора — macOS сама покажет окно с запросом пароля.

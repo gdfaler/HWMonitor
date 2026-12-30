@@ -2,8 +2,9 @@
 import Foundation
 import Darwin
 
-var failures = 0
+var failures = 0, checks = 0
 func check(_ condition: Bool, _ what: String) {
+    checks += 1
     if !condition { failures += 1; print("FAIL: \(what)") }
 }
 
@@ -17,7 +18,9 @@ final class Mock: ProcessBackend {
         table[pid] = ProcState(identity: id, uid: uid, name: name, stopped: stopped, background: background)
         return id
     }
-    func state(_ pid: pid_t) -> ProcState? { table[pid] }
+    var unreadable = Set<pid_t>()
+    func state(_ pid: pid_t) -> ProcState? { unreadable.contains(pid) ? nil : table[pid] }
+    func hasExited(_ pid: pid_t) -> Bool { table[pid] == nil }
     func pids() -> [pid_t] { Array(table.keys) }
     func setBackground(_ pid: pid_t, _ on: Bool) -> Int32 {
         onCall?(); calls.append("bg \(pid) \(on)")
@@ -34,12 +37,24 @@ final class Mock: ProcessBackend {
 final class Memory: JournalStore {
     var data: Data?
     var broken = false
-    func load() -> Data? { data }
-    func save(_ d: Data) -> Bool { if broken { return false }; data = d; return true }
+    var unreadable = false
+    var afterSave: (() -> Void)?
+    func load() throws -> Data? {
+        if unreadable { throw CocoaError(.fileReadNoPermission) }
+        return data
+    }
+    func save(_ d: Data) -> Bool {
+        if broken { return false }
+        data = d
+        let hook = afterSave
+        afterSave = nil
+        hook?()
+        return true
+    }
 }
 
 func make(_ mock: Mock, _ store: Memory, boot: String = "b", owner: Bool = true) -> ProcessController {
-    ProcessController(backend: mock, store: store, boot: boot, selfPid: 999, uid: 501, isOwner: owner)
+    ProcessController(backend: mock, store: store, boot: boot, selfPid: 999, uid: 501, isOwner: owner, now: { Date(timeIntervalSince1970: 1.5) })
 }
 
 // Защита и проверка личности
@@ -86,6 +101,19 @@ do {
     s.broken = false
     m.error = EPERM
     check(c.throttle(a, auto: true) == .denied && c.leases.isEmpty, "EPERM leaves no lease")
+}
+// The journal write can outlive the process the user selected.
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(24)
+    s.afterSave = { _ = m.add(24, start: 2) }
+    check(c.suspend(id) == .mismatch, "PID reused while writing suspension intent")
+    check(c.leases.isEmpty && m.calls.isEmpty, "no signal to replacement process")
+    let next = m.add(25)
+    s.afterSave = { m.table[25]?.background = true }
+    check(c.throttle(next, auto: true) == .failed, "priority changed while writing intent")
+    make(m, s).recover()
+    check(m.calls.isEmpty && m.table[25]?.background == true, "no stale recovery after aborted actions")
 }
 // Неудачное восстановление не забывается
 do {
@@ -144,14 +172,172 @@ do {
     c.release(a)
     check(!m.table[11]!.background && !m.table[12]!.background, "descendants released with parent")
     check(m.table[13]!.background && c.leases.isEmpty, "stranger untouched")
-    c.adopt(stranger, auto: true, since: Date())
-    check(c.leases.isEmpty, "adopt: older than throttle is not ours")
-    c.adopt(stranger, auto: true, since: Date(timeIntervalSince1970: 0))
-    check(c.leases[stranger]?.background == true, "adopt: born after throttle")
+    check(c.unthrottle(stranger) == .already && m.table[13]!.background, "do not override external priority")
     _ = (child, grandchild)
 }
-// Настоящий потомок замедленного процесса
 do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let parent = m.add(10), existing = m.add(11, start: 1, stopped: true, background: true)
+    m.table[11]?.parent = 10
+    _ = c.throttle(parent, auto: true)
+    check(c.throttle(existing, auto: true) == .already, "preexisting priority")
+    check(c.resume(existing) == .already, "preexisting suspension")
+    c.restoreAll()
+    check(m.table[11]!.background && m.table[11]!.stopped, "preexisting child unchanged")
+    check(m.calls == ["bg 10 true", "bg 10 false"], "only parent changed")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m,s)
+    let parent = m.add(10)
+    _ = c.throttle(parent, auto:true)
+    let child = m.add(11,start:2,background:true)
+    m.table[11]?.parent = 10
+    c.prune()
+    _ = c.throttle(child, auto:false)
+    m.error = EPERM
+    check(c.releaseBatch([parent], automaticOnly:true) == [.failed], "surface failed release")
+    check(c.leases[parent]?.auto == true, "failed release still tracked")
+    m.error = 0
+    c.releaseBatch([parent], automaticOnly:true)
+    check(m.table[11]!.background && !m.table[10]!.background, "manual child survives automatic release")
+    c.restoreAll()
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m,s)
+    let id = m.add(20)
+    _ = c.throttle(id, auto:true)
+    s.broken = true
+    check(c.throttle(id, auto:false) == .failed && c.leases[id]?.auto == true, "failed manual takeover")
+    s.broken = false
+    m.table[20]?.uid = 0
+    check(c.release(id) == .denied && m.table[20]!.background, "UID rechecked on restore")
+    m.table[20]?.uid = 501
+    m.table[20]?.name = "Finder"
+    check(c.release(id) == .protected && m.table[20]!.background, "protected name rechecked on restore")
+}
+// A transient lookup failure is not evidence that a PID exited.
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    _ = c.suspend(id)
+    _ = c.throttle(id, auto: false)
+    m.unreadable.insert(10)
+    c.prune()
+    check(c.leases[id]?.suspended == true, "lookup failure preserves lease")
+    let next = make(m, s)
+    next.recover()
+    check(next.leases[id]?.background == true, "startup lookup failure keeps both actions")
+    m.unreadable.remove(10)
+    next.prune()
+    check(!m.table[10]!.stopped && !m.table[10]!.background, "recovery retries once readable")
+    _ = next.suspend(id)
+    m.table[10] = nil
+    next.prune()
+    check(next.leases.isEmpty, "confirmed exit retires lease")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    _ = c.suspend(id)
+    m.calls.removeAll()
+    s.broken = true
+    check(c.resume(id) == .failed && m.calls.isEmpty && m.table[10]!.stopped, "no resume without durable intent")
+    s.broken = false
+    s.afterSave = { _ = m.add(10, start: 7, stopped: true) }
+    check(c.resume(id) == .mismatch && m.calls.isEmpty, "recheck PID before resume")
+}
+for priority in [true, false] {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    _ = priority ? c.throttle(id, auto: true) : c.suspend(id)
+    m.onCall = { s.broken = true }
+    let result = priority ? c.release(id) : c.resume(id)
+    check(result == .failed && c.leases.isEmpty, "failed final save is visible")
+    m.onCall = nil
+    s.broken = false
+    m.calls.removeAll()
+    m.table[10]?.background = priority
+    m.table[10]?.stopped = !priority
+    let next = make(m, s)
+    next.recover()
+    next.restoreAll()
+    next.releaseBatch([id], automaticOnly: true)
+    check(m.calls.isEmpty, "ambiguous journal never undoes external state")
+    check((priority ? next.release(id) : next.resume(id)) == .done, "explicit action resolves interrupted restore")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    let corrupt = Data("broken".utf8)
+    s.data = corrupt
+    c.recover()
+    check(c.suspend(id) == .failed && m.calls.isEmpty && s.data == corrupt, "corrupt journal stays intact")
+    c.restoreAll()
+    check(s.data == corrupt, "shutdown preserves corrupt journal")
+    check(make(m, s, boot: "").throttle(id, auto: true) == .failed, "missing boot identifier")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    _ = c.suspend(id)
+    let original = s.data
+    s.unreadable = true
+    let blocked = make(m, s)
+    var warned = false
+    blocked.onIssue = { if case .unreadable = $0 { warned = true } }
+    blocked.recover()
+    check(warned && blocked.throttle(id, auto: true) == .failed, "read error disables control and warns")
+    blocked.restoreAll()
+    check(original == s.data && m.table[10]!.stopped, "read error preserves recovery file")
+    s.unreadable = false
+    make(m, s).recover()
+    check(!m.table[10]!.stopped, "accessible journal can be recovered")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    m.error = EPERM
+    m.onCall = { s.broken = true }
+    check(c.suspend(id) == .failed, "failed rollback is surfaced")
+    m.error = 0
+    m.onCall = nil
+    m.calls.removeAll()
+    s.broken = false
+    m.table[10]?.stopped = true
+    let next = make(m, s)
+    next.recover()
+    check(next.resumeOwn(id) == .failed && m.calls.isEmpty, "incomplete acquisition cannot resume another pause")
+}
+do {
+    let m = Mock(), s = Memory(), c = make(m, s)
+    let id = m.add(10)
+    _ = c.suspend(id)
+    let next = make(m, s)
+    s.broken = true
+    next.recover()
+    check(m.table[10]!.stopped && next.needsSave, "unwritable startup retains ownership")
+    s.broken = false
+    next.prune()
+    check(!m.table[10]!.stopped && !next.needsSave, "bounded retry after journal failure")
+}
+let canChangePriority: Bool = {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    child.arguments = ["3"]
+    try! child.run()
+    defer { child.terminate(); child.waitUntilExit() }
+    usleep(100_000)
+    let error = SystemProcessBackend().setBackground(child.processIdentifier, true)
+    if error == EPERM && ProcessInfo.processInfo.environment["HWMON_ALLOW_RESTRICTED_TESTS"] == "1" {
+        print("SKIP: changing child priority not permitted, skipping live priority checks")
+        return false
+    }
+    check(error == 0, "system priority capability")
+    return error == 0
+}()
+
+// Настоящий потомок замедленного процесса
+if canChangePriority {
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
     p.arguments = ["-c", "sleep 1; sleep 30 & echo $!; wait"]
     let out = Pipe(); p.standardOutput = out
@@ -186,10 +372,12 @@ do {
     usleep(200_000)
     let id = backend.state(pid)!.identity
     let first = controller()
-    check(first.throttle(id, auto: true) == .done, "real throttle")
-    check(backend.state(pid)!.background, "real bg flag visible")
-    first.prune()
-    check(first.leases[id]?.background == true, "prune keeps live lease")
+    if canChangePriority {
+        check(first.throttle(id, auto: true) == .done, "real throttle")
+        check(backend.state(pid)!.background, "real bg flag visible")
+        first.prune()
+        check(first.leases[id]?.background == true, "prune keeps live lease")
+    }
     check(first.suspend(id) == .done, "real suspend")
     first.prune()
     check(first.leases[id]?.suspended == true, "prune right after SIGSTOP")
@@ -198,15 +386,17 @@ do {
     usleep(200_000)
     check(!backend.state(pid)!.background && !backend.state(pid)!.stopped, "real recover")
     // Фоновый режим, выставленный не нами, остаётся
-    setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
     let second = controller()
-    check(second.throttle(id, auto: true) == .already, "real external bg")
-    second.restoreAll()
-    check(backend.state(pid)!.background, "external bg preserved")
+    if canChangePriority {
+        setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
+        check(second.throttle(id, auto: true) == .already, "real external bg")
+        second.restoreAll()
+        check(backend.state(pid)!.background, "external bg preserved")
+    }
     check(second.suspend(id) == .done && second.terminate(id, force: false) == .done, "quit suspended")
     p.waitUntilExit()
     check(backend.state(pid) == nil, "terminated")
 }
 
-print(failures == 0 ? "OK" : "\(failures) failures")
+print(failures == 0 ? "OK: \(checks) process checks" : "\(failures) failures")
 exit(failures == 0 ? 0 : 1)

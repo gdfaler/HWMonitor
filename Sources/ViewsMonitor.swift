@@ -46,7 +46,8 @@ struct ThermalBanner: View {
     }
 
     private func coolingLine(_ s: Snapshot) -> String {
-        if s.fans.isEmpty { return tr("Passive cooling · no fan", "Пассивное охлаждение · вентилятора нет") }
+        if s.fanCount == 0 { return tr("Passive cooling", "Пассивное охлаждение") }
+        if s.fans.isEmpty { return tr("Fan data unavailable", "Нет данных о вентиляторах") }
         return s.fans.map { tr("Fan \($0.id + 1): \(Int($0.rpm)) rpm", "Вентилятор \($0.id + 1): \(Int($0.rpm)) об/мин") }.joined(separator: " · ")
     }
 
@@ -85,15 +86,15 @@ struct OverviewView: View {
             ThermalBanner()
             LazyVGrid(columns: tiles, spacing: 12) {
                 tempTile(s)
-                StatTile(label: tr("CPU", "Процессор"), value: fmtPct(s.cpuTotal),
+                StatTile(label: tr("CPU", "Процессор"), value: s.hasCPULoad ? fmtPct(s.cpuTotal) : "—",
                          detail: "\(model.topology.pName) \(fmtPct(s.cpuP)) · \(model.topology.eName) \(fmtPct(s.cpuE))",
                          meter: s.cpuTotal)
                 StatTile(label: tr("System power", "Мощность системы"), value: fmtWatts(s.powerSystem),
                          detail: tr("chip \(fmtWatts(s.powerSoC)) · GPU \(fmtWatts(s.powerGPU))", "чип \(fmtWatts(s.powerSoC)) · GPU \(fmtWatts(s.powerGPU))"))
                 memoryTile(s)
-                StatTile(label: "GPU", value: fmtPct(s.gpu.utilization ?? s.gpuActive ?? 0),
+                StatTile(label: "GPU", value: (s.gpu.utilization ?? s.gpuActive).map(fmtPct) ?? "—",
                          detail: "\(fmtWatts(s.powerGPU)) · \(fmtTemp(s.tempGPU))",
-                         meter: s.gpu.utilization ?? s.gpuActive ?? 0, meterColor: gpuColor)
+                         meter: s.gpu.utilization ?? s.gpuActive, meterColor: gpuColor)
                 batteryTile(s)
             }
             HStack {
@@ -130,10 +131,15 @@ struct OverviewView: View {
     }
 
     private func memoryTile(_ s: Snapshot) -> StatTile {
-        let badge: (Severity, String) = s.mem.pressure >= 4 ? (.critical, tr("Low", "Не хватает"))
-            : s.mem.pressure >= 2 ? (.warning, tr("Pressure", "Давление")) : (.good, tr("Normal", "Норма"))
-        return StatTile(label: tr("Memory", "Память"), value: fmtBytes(s.mem.used),
-                        detail: tr("of \(fmtBytes(s.mem.total)) · swap \(fmtBytes(s.mem.swapUsed))", "из \(fmtBytes(s.mem.total)) · своп \(fmtBytes(s.mem.swapUsed))"),
+        let label = tr("Memory", "Память")
+        guard s.mem.total > 0 else { return StatTile(label: label, value: "—") }
+        let badge: (Severity, String)? = s.mem.pressure.map { pressure in
+            pressure >= 4 ? (.critical, tr("Low", "Не хватает"))
+                : pressure >= 2 ? (.warning, tr("Pressure", "Давление")) : (.good, tr("Normal", "Норма"))
+        }
+        let swap = s.mem.swapAvailable ? fmtBytes(s.mem.swapUsed) : "—"
+        return StatTile(label: label, value: fmtBytes(s.mem.used),
+                        detail: tr("of \(fmtBytes(s.mem.total)) · swap \(swap)", "из \(fmtBytes(s.mem.total)) · своп \(swap)"),
                         badge: badge, meter: s.mem.usedFraction)
     }
 
@@ -159,14 +165,24 @@ struct TopProcessesCard: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        let top = model.processes.grouped.sorted { $0.cpu > $1.cpu }.prefix(5)
+        let totalPower = model.processes.totalPower
+        let top = model.processes.topPower
         Card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    CardTitle(tr("What's using the CPU", "Что нагружает процессор"))
+                    CardTitle(tr("Load and heat", "Нагрузка и нагрев"))
                     Spacer()
                     Button(tr("All processes", "Все процессы")) { model.page = .processes }
                         .buttonStyle(.link)
+                }
+                if let time = model.cooling.onset {
+                    HStack {
+                        Text(tr("Temperature rising since", "Нагрев с"))
+                        Text(time, style: .time)
+                        if let rate = model.cooling.slope {
+                            Text(fmtNumber(rate, digits: 1) + tr(" °C/s", " °C/с"))
+                        }
+                    }.font(.callout).foregroundStyle(.secondary)
                 }
                 if top.isEmpty {
                     Text(tr("Collecting data…", "Собираю данные…")).font(.callout).foregroundStyle(Palette.muted)
@@ -179,7 +195,11 @@ struct TopProcessesCard: View {
                             Text(tr("slowed", "замедлен")).font(.caption).foregroundStyle(Palette.muted)
                         }
                         Spacer(minLength: 8)
-                        Meter(value: row.cpu / 100 / Double(max(1, model.topology.isP.count)) * 4).frame(width: 120)
+                        if totalPower > 0 {
+                            Meter(value: row.power / totalPower).frame(width: 75)
+                            Text(row.hasPower ? fmtPct(row.power / totalPower) : "—").frame(width: 43, alignment: .trailing)
+                            Text(row.hasPower ? fmtWatts(row.power) : "—").frame(width: 70, alignment: .trailing)
+                        }
                         Text(fmtNumber(row.cpu, digits: 0) + "%")
                             .foregroundStyle(Palette.ink).monospacedDigit().frame(width: 52, alignment: .trailing)
                         Text(fmtBytes(row.mem))
@@ -187,7 +207,7 @@ struct TopProcessesCard: View {
                     }
                     .font(.callout)
                 }
-                Text(tr("100% is one full core. The bar fills up at 250%.", "100% — одно ядро целиком. Полоса заполняется на 250%."))
+                Text(tr("Estimated share of measured app power, watts, CPU and memory. 100% CPU equals one core.", "Доля измеренной мощности процессов, ватты, CPU и память. 100% CPU — одно ядро. Мощность оценочная."))
                     .font(.caption).foregroundStyle(Palette.muted)
             }
         }
@@ -198,7 +218,7 @@ struct ProcIcon: View {
     let pid: pid_t
 
     var body: some View {
-        if let icon = AppIcons.shared.info(pid).icon {
+        if let icon = AppIcons.shared.icon(pid) {
             Image(nsImage: icon).resizable().frame(width: 18, height: 18)
         } else {
             Image(systemName: "gearshape").foregroundStyle(Palette.muted).frame(width: 18, height: 18)
@@ -265,48 +285,53 @@ struct CPUView: View {
             s.temps.lazy.filter { $0.group == group }.map(\.value).max()
         }
         VStack(alignment: .leading, spacing: 12) {
-            Text("\(model.topology.chip) · \(model.topology.pCount) \(model.topology.pName) + \(model.topology.eCount) \(model.topology.eName)")
-                .font(.callout).foregroundStyle(Palette.ink2)
-            HStack(alignment: .top, spacing: 12) {
-                ClusterCard(title: tr("\(model.topology.pName) cores", "\(model.topology.pName)-ядра"), cores: s.cores.filter(\.isP), usage: s.cpuP,
-                            freq: s.freqP, maxFreq: s.maxFreqP, temp: hottest(.cpuP), color: pColor)
-                ClusterCard(title: tr("\(model.topology.eName) cores", "\(model.topology.eName)-ядра"), cores: s.cores.filter { !$0.isP }, usage: s.cpuE,
-                            freq: s.freqE, maxFreq: s.maxFreqE, temp: hottest(.cpuE), color: eColor)
-            }
-            HStack {
-                Spacer()
+            if model.page == .cpu {
+                Text("\(model.topology.chip) · \(model.topology.pCount) \(model.topology.pName) + \(model.topology.eCount) \(model.topology.eName)")
+                    .font(.callout).foregroundStyle(Palette.ink2)
+                HStack(alignment: .top, spacing: 12) {
+                    ClusterCard(title: tr("\(model.topology.pName) cores", "\(model.topology.pName)-ядра"), cores: s.cores.filter(\.isP), usage: s.cpuP,
+                                freq: s.freqP, maxFreq: s.maxFreqP, temp: hottest(.cpuP), color: pColor)
+                    ClusterCard(title: tr("\(model.topology.eName) cores", "\(model.topology.eName)-ядра"), cores: s.cores.filter { !$0.isP }, usage: s.cpuE,
+                                freq: s.freqE, maxFreq: s.maxFreqE, temp: hottest(.cpuE), color: eColor)
+                }
+                HStack {
+                    Spacer()
+                    WindowPicker()
+                }
+                HistoryChart(title: tr("Load by cluster", "Нагрузка по кластерам"), points: model.chart,
+                             series: [ChartSeries(name: model.topology.pName, color: pColor, metric: .cpuP),
+                                      ChartSeries(name: model.topology.eName, color: eColor, metric: .cpuE)],
+                             window: model.window, scale: pctScale, format: pctAxis, height: 170)
+                KeyValue(tr("CPU power · IOReport", "Мощность CPU · IOReport"), fmtWatts(s.powerCPU))
+            } else {
                 WindowPicker()
-            }
-            HistoryChart(title: tr("Load by cluster", "Нагрузка по кластерам"), points: model.chart,
-                         series: [ChartSeries(name: model.topology.pName, color: pColor, metric: .cpuP),
-                                  ChartSeries(name: model.topology.eName, color: eColor, metric: .cpuE)],
-                         window: model.window, scale: pctScale, format: pctAxis, height: 170)
-            HStack(alignment: .top, spacing: 12) {
-                gpuCard(s)
-                HistoryChart(title: tr("GPU load", "Нагрузка GPU"), points: model.chart,
-                             series: [ChartSeries(name: "GPU", color: gpuColor, metric: .gpu)],
-                             window: model.window, scale: pctScale, format: pctAxis)
+                VStack(alignment: .leading, spacing: 12) {
+                    gpuCard(s)
+                    HistoryChart(title: tr("GPU load", "Нагрузка GPU"), points: model.chart,
+                                 series: [ChartSeries(name: "GPU", color: gpuColor, metric: .gpu)],
+                                 window: model.window, scale: pctScale, format: pctAxis)
+                }
             }
         }
     }
 
     private func gpuCard(_ s: Snapshot) -> some View {
-        let load = s.gpu.utilization ?? s.gpuActive ?? 0
+        let load = s.gpu.utilization ?? s.gpuActive
         return Card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     RoundedRectangle(cornerRadius: 1.5).fill(gpuColor).frame(width: 12, height: 3).offset(y: -4)
                     CardTitle("GPU · \(s.gpu.name)")
                     Spacer()
-                    Text(fmtPct(load)).font(.title2.weight(.semibold)).foregroundStyle(Palette.ink)
+                    Text(load.map(fmtPct) ?? "—").font(.title2.weight(.semibold)).foregroundStyle(Palette.ink)
                 }
-                Meter(value: load, color: gpuColor, height: 8)
+                Meter(value: load ?? 0, color: gpuColor, height: 8)
                 KeyValue(tr("Renderer", "Рендеринг"), s.gpu.renderer.map(fmtPct) ?? "—")
                 KeyValue(tr("Tiler", "Тайлер"), s.gpu.tiler.map(fmtPct) ?? "—")
                 KeyValue(tr("Power", "Мощность"), fmtWatts(s.powerGPU))
                 KeyValue(tr("Temperature", "Температура"), fmtTemp(s.tempGPU))
-                KeyValue(tr("Memory in use", "Память в работе"), fmtBytes(s.gpu.memInUse))
-                KeyValue(tr("Memory allocated", "Выделено памяти"), fmtBytes(s.gpu.memAllocated))
+                KeyValue(tr("Memory in use", "Память в работе"), s.gpu.memInUse.map(fmtBytes) ?? "—")
+                KeyValue(tr("Memory allocated", "Выделено памяти"), s.gpu.memAllocated.map(fmtBytes) ?? "—")
             }
         }
     }
@@ -403,6 +428,14 @@ struct SensorsView: View {
                 Spacer()
                 Button(tr("Reset Min/Max", "Сбросить мин./макс.")) { model.resetExtremes() }
             }
+            Card {
+                VStack(spacing: 6) {
+                    KeyValue("SMC", s.smcAvailable ? tr("Available", "Доступно") : "—")
+                    KeyValue("IOReport", s.frequencyAvailable ? tr("Available", "Доступно") : "—")
+                    KeyValue(tr("CPU / GPU sensors", "Датчики CPU / GPU"), fmtTemp(s.tempCPU) + " / " + fmtTemp(s.tempGPU))
+                    KeyValue(tr("Fans", "Вентиляторы"), s.fanCount.map(String.init) ?? "—")
+                }
+            }
             if s.temps.isEmpty {
                 Card { Text(tr("SMC sensors are unavailable or still being read…", "Датчики SMC недоступны или ещё опрашиваются…")).foregroundStyle(Palette.muted) }
             }
@@ -491,36 +524,47 @@ struct MemoryView: View {
     var body: some View {
         let s = model.snap
         VStack(alignment: .leading, spacing: 12) {
-            memoryCard(s.mem)
-            HStack {
-                Spacer()
-                WindowPicker()
-            }
-            HistoryChart(title: tr("Memory used", "Занято памяти"), points: model.chart,
-                         series: [ChartSeries(name: tr("Memory", "Память"), color: Palette.blue, metric: .memUsed)],
-                         window: model.window, scale: memoryScale(s.mem.total),
-                         format: { fmtNumber($0, digits: 0) + tr(" GB", " ГБ") })
-            HStack(alignment: .top, spacing: 12) {
-                diskCard(s)
-                HistoryChart(title: tr("Disk", "Диск"), points: model.chart,
-                             series: [ChartSeries(name: tr("Read", "Чтение"), color: Palette.blue, metric: .diskRead),
-                                      ChartSeries(name: tr("Write", "Запись"), color: Palette.orange, metric: .diskWrite)],
-                             window: model.window, scale: .binary(minimumTop: 1_048_576), format: fmtRate)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                Card {
-                    VStack(alignment: .leading, spacing: 8) {
-                        CardTitle(tr("Network", "Сеть"))
-                        KeyValue(tr("Download", "Загрузка"), fmtRate(s.net.inRate))
-                        KeyValue(tr("Upload", "Отдача"), fmtRate(s.net.outRate))
-                        KeyValue(tr("Received since launch", "Принято с запуска монитора"), fmtBytes(s.net.totalIn))
-                        KeyValue(tr("Sent since launch", "Отправлено с запуска монитора"), fmtBytes(s.net.totalOut))
-                    }
+            if model.page == .memory {
+                memoryCard(s.mem)
+                MemoryGrowthView(rises: model.memoryRises)
+                HStack {
+                    Spacer()
+                    WindowPicker()
                 }
-                HistoryChart(title: tr("Network", "Сеть"), points: model.chart,
-                             series: [ChartSeries(name: tr("Download", "Загрузка"), color: Palette.blue, metric: .netIn),
-                                      ChartSeries(name: tr("Upload", "Отдача"), color: Palette.orange, metric: .netOut)],
-                             window: model.window, scale: .binary(minimumTop: 131_072), format: fmtRate)
+                HistoryChart(title: tr("Memory used", "Занято памяти"), points: model.chart,
+                             series: [ChartSeries(name: tr("Memory", "Память"), color: Palette.blue, metric: .memUsed)],
+                             window: model.window, scale: memoryScale(s.mem.total),
+                             format: { fmtNumber($0, digits: 0) + tr(" GB", " ГБ") })
+                HistoryChart(title: "Swap", points: model.chart,
+                             series: [ChartSeries(name: "Swap", color: Palette.orange, metric: .swapUsed)],
+                             window: model.window, scale: .binary(minimumTop: 64),
+                             format: { fmtBytes(UInt64(max(0, $0) * 1_048_576)) }, height: 96)
+            } else if model.page == .disk {
+                WindowPicker()
+                VStack(alignment: .leading, spacing: 12) {
+                    diskCard(s)
+                    HistoryChart(title: tr("Disk", "Диск"), points: model.chart,
+                                 series: [ChartSeries(name: tr("Read", "Чтение"), color: Palette.blue, metric: .diskRead),
+                                          ChartSeries(name: tr("Write", "Запись"), color: Palette.orange, metric: .diskWrite)],
+                                 window: model.window, scale: .binary(minimumTop: 1_048_576), format: fmtRate)
+                }
+            } else {
+                WindowPicker()
+                VStack(alignment: .leading, spacing: 12) {
+                    Card {
+                        VStack(alignment: .leading, spacing: 8) {
+                            CardTitle(tr("Network", "Сеть"))
+                            KeyValue(tr("Download", "Загрузка"), s.net.inRate.map(fmtRate) ?? "—")
+                            KeyValue(tr("Upload", "Отдача"), s.net.outRate.map(fmtRate) ?? "—")
+                            KeyValue(tr("Received since launch", "Принято с запуска монитора"), fmtBytes(s.net.totalIn))
+                            KeyValue(tr("Sent since launch", "Отправлено с запуска монитора"), fmtBytes(s.net.totalOut))
+                        }
+                    }
+                    HistoryChart(title: tr("Network", "Сеть"), points: model.chart,
+                                 series: [ChartSeries(name: tr("Download", "Загрузка"), color: Palette.blue, metric: .netIn),
+                                          ChartSeries(name: tr("Upload", "Отдача"), color: Palette.orange, metric: .netOut)],
+                                 window: model.window, scale: .binary(minimumTop: 131_072), format: fmtRate)
+                }
             }
         }
     }
@@ -531,40 +575,50 @@ struct MemoryView: View {
             (tr("Apps", "Приложения"), m.app, Palette.blue), (tr("Wired", "Системная (wired)"), m.wired, Palette.orange),
             (tr("Compressed", "Сжатая"), m.compressed, Palette.aqua), (tr("File cache", "Кэш файлов"), m.cached, Palette.axis),
         ]
-        let pressure: (Severity, String) = m.pressure >= 4 ? (.critical, tr("Low memory", "Памяти не хватает"))
-            : m.pressure >= 2 ? (.warning, tr("Elevated pressure", "Повышенное давление")) : (.good, tr("Pressure normal", "Давление в норме"))
+        let pressure: (Severity, String)? = m.pressure.map { level in
+            level >= 4 ? (.critical, tr("Low memory", "Памяти не хватает"))
+                : level >= 2 ? (.warning, tr("Elevated pressure", "Повышенное давление")) : (.good, tr("Pressure normal", "Давление в норме"))
+        }
         return Card {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .firstTextBaseline) {
                     CardTitle(tr("Memory", "Память"))
                     Spacer()
-                    StatusBadge(severity: pressure.0, label: pressure.1)
+                    if let pressure { StatusBadge(severity: pressure.0, label: pressure.1) }
+                    else { Text(tr("Pressure unavailable", "Давление недоступно")).foregroundStyle(.secondary) }
                 }
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(fmtBytes(m.used)).font(.system(size: 30, weight: .semibold)).foregroundStyle(Palette.ink)
-                    Text(tr("used of \(fmtBytes(m.total))", "занято из \(fmtBytes(m.total))")).font(.callout).foregroundStyle(Palette.ink2)
-                }
-                SegmentBar(segments: parts.map { ($0.2, Double($0.1) / total) })
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 20)], alignment: .leading, spacing: 6) {
-                    ForEach(parts, id: \.0) { name, bytes, color in
+                if m.total > 0 {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(fmtBytes(m.used)).font(.system(size: 30, weight: .semibold)).foregroundStyle(Palette.ink)
+                        Text(tr("used of \(fmtBytes(m.total))", "занято из \(fmtBytes(m.total))")).font(.callout).foregroundStyle(Palette.ink2)
+                    }
+                    SegmentBar(segments: parts.map { ($0.2, Double($0.1) / total) })
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 20)], alignment: .leading, spacing: 6) {
+                        ForEach(parts, id: \.0) { name, bytes, color in
+                            HStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
+                                Text(name).foregroundStyle(Palette.ink2)
+                                Spacer(minLength: 4)
+                                Text(fmtBytes(bytes)).foregroundStyle(Palette.ink).monospacedDigit()
+                            }
+                            .font(.callout)
+                        }
                         HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 10, height: 10)
-                            Text(name).foregroundStyle(Palette.ink2)
+                            RoundedRectangle(cornerRadius: 2).fill(Palette.grid).frame(width: 10, height: 10)
+                            Text(tr("Free", "Свободно")).foregroundStyle(Palette.ink2)
                             Spacer(minLength: 4)
-                            Text(fmtBytes(bytes)).foregroundStyle(Palette.ink).monospacedDigit()
+                            Text(fmtBytes(m.free)).foregroundStyle(Palette.ink).monospacedDigit()
                         }
                         .font(.callout)
                     }
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 2).fill(Palette.grid).frame(width: 10, height: 10)
-                        Text(tr("Free", "Свободно")).foregroundStyle(Palette.ink2)
-                        Spacer(minLength: 4)
-                        Text(fmtBytes(m.free)).foregroundStyle(Palette.ink).monospacedDigit()
-                    }
-                    .font(.callout)
+                } else {
+                    Text(tr("Memory data unavailable", "Данные о памяти недоступны")).foregroundStyle(.secondary)
                 }
                 Divider()
-                KeyValue(tr("Swap", "Файл подкачки (своп)"), m.swapTotal > 0 ? tr("\(fmtBytes(m.swapUsed)) of \(fmtBytes(m.swapTotal))", "\(fmtBytes(m.swapUsed)) из \(fmtBytes(m.swapTotal))") : tr("not in use", "не используется"))
+                KeyValue(tr("Available incl. file cache · estimate", "Доступно с учётом кеша · оценка"), m.total > 0 ? "≈ " + fmtBytes(m.availableEstimate) : "—")
+                    .help(tr("Free RAM plus potentially reclaimable file cache. Check pressure to judge memory shortage.",
+                             "Свободная память и файловый кеш, который система может освободить. При нехватке памяти следите за давлением."))
+                KeyValue(tr("Swap", "Файл подкачки (своп)"), !m.swapAvailable ? "—" : m.swapTotal > 0 ? tr("\(fmtBytes(m.swapUsed)) of \(fmtBytes(m.swapTotal))", "\(fmtBytes(m.swapUsed)) из \(fmtBytes(m.swapTotal))") : tr("not in use", "не используется"))
             }
         }
     }
@@ -579,10 +633,10 @@ struct MemoryView: View {
                     Spacer()
                     if tight { StatusBadge(severity: .warning, label: tr("Low space", "Мало места")) }
                 }
-                Meter(value: fraction, color: tight ? Palette.warning : Palette.blue, height: 8)
-                KeyValue(tr("Free", "Свободно"), tr("\(fmtBytes(s.disk.available)) of \(fmtBytes(s.disk.total))", "\(fmtBytes(s.disk.available)) из \(fmtBytes(s.disk.total))"))
-                KeyValue(tr("Read", "Чтение"), fmtRate(s.disk.readRate))
-                KeyValue(tr("Write", "Запись"), fmtRate(s.disk.writeRate))
+                if s.disk.total > 0 { Meter(value: fraction, color: tight ? Palette.warning : Palette.blue, height: 8) }
+                KeyValue(tr("Free", "Свободно"), s.disk.total == 0 ? "—" : tr("\(fmtBytes(s.disk.available)) of \(fmtBytes(s.disk.total))", "\(fmtBytes(s.disk.available)) из \(fmtBytes(s.disk.total))"))
+                KeyValue(tr("Read", "Чтение"), s.disk.readRate.map(fmtRate) ?? "—")
+                KeyValue(tr("Write", "Запись"), s.disk.writeRate.map(fmtRate) ?? "—")
                 KeyValue(tr("SSD temperature", "Температура SSD"), fmtTemp(s.tempSSD))
             }
         }
@@ -624,14 +678,16 @@ struct PowerView: View {
                     if let minutes = b.minutesLeft {
                         KeyValue(b.charging ? tr("Until full", "До полного заряда") : tr("Remaining", "Осталось"), fmtMinutes(minutes))
                     }
-                    KeyValue(b.amps < 0 ? tr("Discharge", "Разряд") : tr("Charge", "Заряд"), fmtWatts(b.watts))
-                    KeyValue(tr("Voltage", "Напряжение"), fmtNumber(b.volts, digits: 2) + tr(" V", " В"))
-                    KeyValue(tr("Current", "Ток"), fmtNumber(b.amps, digits: 2) + tr(" A", " А"))
+                    KeyValue((b.amps ?? 0) < 0 ? tr("Discharge", "Разряд") : tr("Charge", "Заряд"), fmtWatts(b.watts))
+                    KeyValue(tr("Voltage", "Напряжение"), b.volts.map { fmtNumber($0, digits: 2) + tr(" V", " В") } ?? "—")
+                    KeyValue(tr("Current", "Ток"), b.amps.map { fmtNumber($0, digits: 2) + tr(" A", " А") } ?? "—")
                     KeyValue(tr("Temperature", "Температура"), fmtTemp(s.tempBattery))
                     Divider()
                     KeyValue(tr("Health", "Здоровье"), b.health.map(fmtPct) ?? "—")
-                    KeyValue(tr("Capacity", "Ёмкость"), tr("\(b.fullMah) of \(b.designMah) mAh", "\(b.fullMah) из \(b.designMah) мА·ч"))
-                    KeyValue(tr("Cycles", "Циклы"), b.designCycles > 0 ? tr("\(b.cycles) of \(b.designCycles)", "\(b.cycles) из \(b.designCycles)") : "\(b.cycles)")
+                    KeyValue(tr("Capacity", "Ёмкость"), b.health == nil ? "—" : tr("\(b.fullMah) of \(b.designMah) mAh", "\(b.fullMah) из \(b.designMah) мА·ч"))
+                    KeyValue(tr("Cycles", "Циклы"), b.cycles.map { cycles in
+                        b.designCycles > 0 ? tr("\(cycles) of \(b.designCycles)", "\(cycles) из \(b.designCycles)") : "\(cycles)"
+                    } ?? "—")
                 } else {
                     Text(tr("No battery found.", "Батарея не найдена.")).foregroundStyle(Palette.muted)
                 }
@@ -673,5 +729,44 @@ struct PowerView: View {
         guard let b, b.external else { return tr("not connected", "не подключён") }
         if let watts = b.adapterWatts { return tr("\(watts) W", "\(watts) Вт") + (b.adapterName.map { " · \($0)" } ?? "") }
         return tr("connected", "подключён")
+    }
+}
+
+
+struct MemoryGrowthView: View {
+    let rises: [MemoryRise]
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    CardTitle(tr("Memory growth · 5 min", "Рост памяти · 5 мин"))
+                    Spacer()
+                    if rises.contains(where: \.sustained) {
+                        StatusBadge(severity: .warning, label: tr("Possible leak", "Возможная утечка"))
+                    }
+                }
+                if rises.isEmpty {
+                    Text(tr("No increases ≥32 MB observed across five consecutive minutes. Keep this page open or record a session.",
+                            "Пока нет роста от 32 МБ за пять минут непрерывных наблюдений. Оставьте вкладку открытой или включите запись."))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(rises.prefix(5)) { item in
+                    HStack {
+                        Text(item.name).lineLimit(1)
+                        Spacer()
+                        if item.sustained {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warning)
+                        }
+                        Text("+" + fmtBytes(UInt64(item.megabytes * 1_048_576))).monospacedDigit()
+                    }.font(.callout)
+                }
+                if !rises.isEmpty {
+                    Text(tr("Minute medians. A steady increase of at least 256 MB and 20% may also be normal caching.",
+                            "Сравнение медиан за каждую минуту. Даже устойчивый рост от 256 МБ и 20% иногда объясняется кешированием."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }

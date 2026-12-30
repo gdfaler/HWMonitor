@@ -1,407 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
-
-// MARK: - Данные одного замера
-
-struct CoreSample: Identifiable {
-    let id: Int          // логический номер ядра
-    let isP: Bool
-    var usage: Double    // 0...1
-    var mhz: Double?     // средняя частота, пока ядро работало
-}
-
-struct Snapshot {
-    var time = Date()
-    var cores: [CoreSample] = []
-    var cpuTotal = 0.0
-    var cpuP = 0.0
-    var cpuE = 0.0
-    var freqP: Double?
-    var freqE: Double?
-    var maxFreqP: Double?
-    var maxFreqE: Double?
-    var temps: [TempReading] = []
-    var tempCPU: Double?
-    var tempGPU: Double?
-    var tempSoC: Double?       // самая горячая точка чипа
-    var tempBattery: Double?
-    var tempSSD: Double?
-    var powerSystem: Double?
-    var powerBattery: Double?
-    var powerAdapter: Double?
-    var powerSoC: Double?
-    var powerGPU: Double?
-    var rails: [RailReading] = []
-    var fans: [FanReading] = []
-    var gpu = GPUSample()
-    var gpuActive: Double?
-    var mem = MemSample()
-    var disk = DiskSample()
-    var net = NetSample()
-    var battery: BatterySample?
-    var thermalLevel = 0
-    var lowPower = false
-}
-
-enum Metric: Int, CaseIterable {
-    case cpu, cpuP, cpuE, gpu, tempCPU, tempGPU, powerSystem, memUsed, netIn, netOut, diskRead, diskWrite
-}
-
-struct HistoryPoint: Identifiable {
-    let id: Int
-    let t: Date
-    var values: [Double]   // по Metric.rawValue, NaN — нет данных
-
-    subscript(metric: Metric) -> Double? {
-        let v = values[metric.rawValue]
-        return v.isNaN ? nil : v
-    }
-}
-
-// MARK: - Настройки
-
-enum Page: String, CaseIterable, Identifiable {
-    case overview, cpu, sensors, memory, power, processes, controls
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .overview: return tr("Overview", "Обзор")
-        case .cpu: return tr("CPU & GPU", "Процессор и GPU")
-        case .sensors: return tr("Sensors", "Датчики")
-        case .memory: return tr("Memory, Disk, Network", "Память, диск, сеть")
-        case .power: return tr("Power", "Питание")
-        case .processes: return tr("Processes", "Процессы")
-        case .controls: return tr("Controls", "Управление")
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .overview: return "gauge.with.dots.needle.50percent"
-        case .cpu: return "cpu"
-        case .sensors: return "thermometer.medium"
-        case .memory: return "memorychip"
-        case .power: return "battery.75percent"
-        case .processes: return "list.bullet.rectangle"
-        case .controls: return "slider.horizontal.3"
-        }
-    }
-}
-
-enum MenuBarMode: String, Codable, CaseIterable, Identifiable {
-    case tempCPU, temp, cpu, power, icon
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .tempCPU: return tr("Temperature and load", "Температура и нагрузка")
-        case .temp: return tr("Temperature", "Температура")
-        case .cpu: return tr("CPU load", "Нагрузка CPU")
-        case .power: return tr("Power", "Мощность")
-        case .icon: return tr("Icon only", "Только значок")
-        }
-    }
-}
-
-struct AppSettings: Codable, Equatable {
-    var interval = 1.0
-    var windowMinutes = 5
-    var menuBar = MenuBarMode.tempCPU
-    var autoCool = false
-    var coolThreshold = 85.0
-    var coolOnPressure = true
-    var coolMinCPU = 25.0
-    var coolSpareFrontmost = true
-    var coolNotify = true
-    var coolExclusions = ""
-    var keepAwake = false
-    var keepDisplayAwake = false
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let d = AppSettings()
-        interval = try c.decodeIfPresent(Double.self, forKey: .interval) ?? d.interval
-        windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes) ?? d.windowMinutes
-        menuBar = try c.decodeIfPresent(MenuBarMode.self, forKey: .menuBar) ?? d.menuBar
-        autoCool = try c.decodeIfPresent(Bool.self, forKey: .autoCool) ?? d.autoCool
-        coolThreshold = try c.decodeIfPresent(Double.self, forKey: .coolThreshold) ?? d.coolThreshold
-        coolOnPressure = try c.decodeIfPresent(Bool.self, forKey: .coolOnPressure) ?? d.coolOnPressure
-        coolMinCPU = try c.decodeIfPresent(Double.self, forKey: .coolMinCPU) ?? d.coolMinCPU
-        coolSpareFrontmost = try c.decodeIfPresent(Bool.self, forKey: .coolSpareFrontmost) ?? d.coolSpareFrontmost
-        coolNotify = try c.decodeIfPresent(Bool.self, forKey: .coolNotify) ?? d.coolNotify
-        coolExclusions = try c.decodeIfPresent(String.self, forKey: .coolExclusions) ?? d.coolExclusions
-        keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? d.keepAwake
-        keepDisplayAwake = try c.decodeIfPresent(Bool.self, forKey: .keepDisplayAwake) ?? d.keepDisplayAwake
-        sanitize()
-    }
-
-    private mutating func sanitize() {
-        func clamp(_ v: Double, _ range: ClosedRange<Double>, _ fallback: Double) -> Double {
-            v.isFinite ? min(max(v, range.lowerBound), range.upperBound) : fallback
-        }
-        interval = clamp(interval, 1...60, 1)
-        windowMinutes = min(max(windowMinutes, 1), 15)
-        coolThreshold = clamp(coolThreshold, 60...100, 85)
-        coolMinCPU = clamp(coolMinCPU, 5...200, 25)
-    }
-
-    static func load() -> AppSettings {
-        guard let data = UserDefaults.standard.data(forKey: "settings"),
-              let saved = try? JSONDecoder().decode(AppSettings.self, from: data) else { return AppSettings() }
-        return saved
-    }
-
-    func save() {
-        if let data = try? JSONEncoder().encode(self) { UserDefaults.standard.set(data, forKey: "settings") }
-    }
-}
-
-/// Готовые наборы настроек. На Mac без вентилятора охлаждение — это управление тем, сколько тепла выделяется.
-enum Profile: String, CaseIterable, Identifiable {
-    case cool, balanced, full
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .cool: return tr("Cool", "Прохладный")
-        case .balanced: return tr("Balanced", "Сбалансированный")
-        case .full: return tr("Maximum", "Максимум")
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .cool: return "snowflake"
-        case .balanced: return "circle.lefthalf.filled"
-        case .full: return "bolt.fill"
-        }
-    }
-
-    var summary: String {
-        switch self {
-        case .cool: return tr("Low Power Mode on; background apps are slowed down from 70°.", "Энергосбережение включено, фоновые приложения замедляются уже с 70°.")
-        case .balanced: return tr("Full performance; auto-cooling kicks in at 85°.", "Полная мощность, автоохлаждение срабатывает с 85°.")
-        case .full: return tr("No limits, Mac stays awake. Expect a hot chassis.", "Без ограничений, Mac не засыпает. Корпус будет горячим.")
-        }
-    }
-
-    var lowPower: Bool { self == .cool }
-}
-
-// MARK: - Сбор данных в фоне
-
-final class Sampler {
-    private let queue = DispatchQueue(label: "local.hwmonitor.sampler", qos: .utility)
-    private var timer: DispatchSourceTimer?
-    private var prepared = false
-    private var smc: SMC?
-    private var sensors: SensorReader?
-    private var ioreport: IOReportSampler?
-    private let cpuReader = CPULoadReader()
-    private let memoryReader = MemoryReader()
-    private let netReader = NetReader()
-    private let diskReader = DiskReader()
-    private let thermal = ThermalReader()
-    private let processes = ProcessSampler()
-    private let topology: CPUTopology
-    private var tick = 0
-    private var lastProcessPass = 0.0
-    private var battery: BatterySample?
-    private var allSensors = false
-    private var wantProcesses = true
-
-    var onSnapshot: ((Snapshot) -> Void)?
-    var onProcesses: (([ProcInfo]) -> Void)?
-
-    init(topology: CPUTopology) {
-        self.topology = topology
-    }
-
-    func start(interval: Double) {
-        queue.async { [weak self] in
-            guard let self else { return }
-            if !self.prepared {
-                self.prepared = true
-                self.smc = SMC()
-                self.sensors = self.smc.map { SensorReader(smc: $0) }
-                self.ioreport = IOReportSampler()
-            }
-            self.timer?.cancel()
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(100))
-            timer.setEventHandler { [weak self] in self?.fire() }
-            timer.resume()
-            self.timer = timer
-        }
-    }
-
-    /// Что сейчас нужно интерфейсу: все датчики читаются только для раздела «Датчики»,
-    /// процессы — только когда их кто-то видит или работает автоохлаждение.
-    func setDemand(allSensors: Bool, processes: Bool) {
-        queue.async {
-            let resumed = processes && !self.wantProcesses
-            self.allSensors = allSensors
-            self.wantProcesses = processes
-            if resumed { self.passProcesses() }
-        }
-    }
-
-    /// Внеочередной проход по процессам — чтобы действие пользователя сразу отразилось в таблице.
-    func refreshProcesses() {
-        queue.asyncAfter(deadline: .now() + 0.25) { self.passProcesses() }
-    }
-
-    private func fire() {
-        let snapshot = collect()
-        DispatchQueue.main.async { self.onSnapshot?(snapshot) }
-        if wantProcesses, ProcessInfo.processInfo.systemUptime - lastProcessPass >= 2.9 { passProcesses() }
-    }
-
-    private func passProcesses() {
-        lastProcessPass = ProcessInfo.processInfo.systemUptime
-        let list = processes.sample()
-        DispatchQueue.main.async { self.onProcesses?(list) }
-    }
-
-    private func collect() -> Snapshot {
-        var s = Snapshot()
-        let usage = cpuReader.sample()
-        let io = ioreport?.sample()
-
-        var pIndex = 0, eIndex = 0
-        var pLoad = 0.0, eLoad = 0.0
-        var pFreq = 0.0, pActive = 0.0, eFreq = 0.0, eActive = 0.0
-        for (i, isP) in topology.isP.enumerated() {
-            var core = CoreSample(id: i, isP: isP, usage: i < usage.count ? usage[i] : 0)
-            let stat = isP ? io?.p[pIndex] : io?.e[eIndex]
-            core.mhz = stat?.mhz
-            if let stat, let mhz = stat.mhz {
-                if isP {
-                    pFreq += stat.active * mhz
-                    pActive += stat.active
-                } else {
-                    eFreq += stat.active * mhz
-                    eActive += stat.active
-                }
-            }
-            if isP {
-                pIndex += 1
-                pLoad += core.usage
-            } else {
-                eIndex += 1
-                eLoad += core.usage
-            }
-            s.cores.append(core)
-        }
-        s.cpuP = pLoad / Double(max(1, topology.pCount))
-        s.cpuE = eLoad / Double(max(1, topology.eCount))
-        s.cpuTotal = (pLoad + eLoad) / Double(max(1, topology.isP.count))
-        s.freqP = pActive > 0 ? pFreq / pActive : nil
-        s.freqE = eActive > 0 ? eFreq / eActive : nil
-        s.maxFreqP = ioreport?.pTable.last
-        s.maxFreqE = ioreport?.eTable.last
-
-        if let sensors {
-            // Раз в пять замеров читаем всё, чтобы минимумы и максимумы копились и в фоне.
-            let temps = sensors.readTemps(all: allSensors || tick % 5 == 0)
-            func hottest(_ group: SensorGroup) -> Double? {
-                temps.lazy.filter { $0.group == group }.map(\.value).max()
-            }
-            s.temps = temps
-            s.tempCPU = [hottest(.cpuP), hottest(.cpuE)].compactMap { $0 }.max()
-            s.tempGPU = hottest(.gpu)
-            s.tempSoC = [s.tempCPU, s.tempGPU].compactMap { $0 }.max()
-            s.tempBattery = hottest(.battery)
-            s.tempSSD = hottest(.ssd)
-
-            let rails = sensors.readRails(all: allSensors)
-            func rail(_ key: String) -> Double? { rails.first { $0.key == key }?.watts }
-            s.rails = rails
-            s.powerSystem = rail("PSTR")
-            s.powerBattery = rail("PPBR")
-            s.powerAdapter = rail("PDTR")
-            s.powerSoC = io?.cpuWatts ?? rail("PHPS")
-            s.fans = sensors.readFans()
-        }
-        s.powerGPU = io?.gpuWatts
-        s.gpuActive = io?.gpuActive
-        s.gpu = readGPU()
-        s.mem = memoryReader.sample()
-        s.disk = diskReader.sample()
-        s.net = netReader.sample()
-        if tick % 5 == 0 { battery = readBattery() }
-        s.battery = battery
-        s.thermalLevel = thermal.level()
-        s.lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        tick += 1
-        return s
-    }
-}
-
-// MARK: - Процессы для интерфейса
-
-struct ProcRow: Identifiable, Equatable {
-    let id: String
-    let mainPid: pid_t
-    let isGroup: Bool
-    var name: String
-    var pids: [pid_t]
-    var cpu: Double
-    var mem: UInt64
-    var power: Double
-    var pShare: Double
-    var owned: Bool
-    var throttled: Bool
-    var stopped: Bool
-    /// Процессы строки в том виде, в каком их видел пользователь: действие не уйдёт другому процессу с тем же pid.
-    var targets: [ProcIdentity]
-}
-
-@MainActor
-final class ProcessStore: ObservableObject {
-    @Published fileprivate(set) var grouped: [ProcRow] = []
-    @Published fileprivate(set) var flat: [ProcRow] = []
-    @Published fileprivate(set) var throttledCount = 0
-    @Published fileprivate(set) var stoppedCount = 0
-}
-
-/// Текст в строке меню живёт отдельно от замеров: значок перерисовывает системный процесс,
-/// и дёргать его каждую секунду без изменения текста незачем.
-@MainActor
-final class MenuBarState: ObservableObject {
-    @Published fileprivate(set) var title = ""
-}
-
-struct CoolingEvent: Identifiable {
-    let id = UUID()
-    let time: Date
-    let text: String
-}
-
-/// Значки и названия приложений по pid.
-@MainActor
-final class AppIcons {
-    static let shared = AppIcons()
-    private var cache: [pid_t: (name: String?, icon: NSImage?)] = [:]
-
-    /// Значки завершившихся приложений не копим: их pid может достаться другому.
-    func prune(alive: Set<pid_t>) {
-        cache = cache.filter { alive.contains($0.key) }
-    }
-
-    func info(_ pid: pid_t) -> (name: String?, icon: NSImage?) {
-        if let cached = cache[pid] { return cached }
-        if cache.count > 3000 { cache.removeAll() }
-        let app = NSRunningApplication(processIdentifier: pid)
-        let value = (app?.localizedName, app?.icon)
-        cache[pid] = value
-        return value
-    }
-}
+import UniformTypeIdentifiers
 
 // MARK: - Модель приложения
 
@@ -412,17 +12,41 @@ final class AppModel: ObservableObject {
     /// Замер, который видит интерфейс. Обновляется, только пока открыто окно или меню:
     /// иначе SwiftUI каждую секунду пересчитывал бы графики, которых никто не видит.
     @Published private(set) var snap = Snapshot()
-    @Published private(set) var chart: [HistoryPoint] = []
+    private(set) var chart: [HistoryPoint] = []
     private(set) var extremes: [String: ClosedRange<Double>] = [:]
     @Published var settings: AppSettings {
         didSet { if settings != oldValue { settingsChanged(from: oldValue) } }
     }
     @Published var page = Page.overview {
-        didSet { updateDemand() }
+        didSet {
+            if !windowVisible { refreshAfterInteraction() }
+            updateDemand()
+            publish()
+            if page == .history { reloadHistory() }
+        }
     }
     var windowVisible = false {
         didSet { if windowVisible != oldValue { visibilityChanged() } }
     }
+    // A navigation event can precede the window's occlusion update. Allow a first
+    // scan and its baseline even when macOS still reports the window as hidden.
+    private var refreshUntil = 0.0
+    private var displaying: Bool {
+        windowVisible || ProcessInfo.processInfo.systemUptime < refreshUntil
+    }
+
+    func refreshAfterInteraction() {
+        guard !windowVisible else { return }
+        let end = ProcessInfo.processInfo.systemUptime + 8
+        refreshUntil = end
+        updateDemand()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.refreshUntil == end else { return }
+            self.refreshUntil = 0
+            self.updateDemand()
+        }
+    }
+
     /// Спрашивает у приложения, видно ли сейчас главное окно.
     var visibilityProbe: (() -> Bool)?
     var popoverVisible = false {
@@ -437,22 +61,48 @@ final class AppModel: ObservableObject {
 
     let topology = CPUTopology.read()
     let processes = ProcessStore()
-    let menuBar = MenuBarState()
+    private(set) var memoryRises: [MemoryRise] = []
+    private var lastGrowth = Date.distantPast
+    private(set) var diagnostics = Diagnostics()
+    private(set) var processHistory = ProcessHistory()
+    private(set) var menuBar = MenuBarState()
+    var onMenuChange: ((MenuBarState) -> Void)?
+    var openMonitor: (() -> Void)?
 
     private let sampler: Sampler
+    private var demand = SamplingDemand()
     private let keepAwake = KeepAwake()
     private var latest = Snapshot()
-    private var history: [HistoryPoint] = []
+    private var history = LiveHistory()
+    private let archive = Archive()
+    private var session: Recording?
+    @Published private(set) var recording = false
+    @Published private(set) var recordings: [Recording] = []
+    @Published private(set) var archived: [HistoryPoint] = []
+    @Published private(set) var daily: [Date: SampleSummary] = [:]
+    @Published var period = 60 { didSet { reloadHistory() } }
+    private var lastHistory = Date.distantPast
+    private var queryID = 0
+    var activeRecording: Recording? { session }
+    var archiveWindow: ClosedRange<Date> {
+        snap.time.addingTimeInterval(-Double(period) * 60)...snap.time
+    }
     private var sequence = 0
     private var procs: [ProcInfo] = []
     private let control = ProcessController.system()
     /// Приложения, замедлённые целиком: ключ — pid владельца группы.
-    private var throttledGroups: [pid_t: (leader: ProcIdentity?, auto: Bool, since: Date)] = [:]
+    private var throttledGroups: [pid_t: (leader: ProcIdentity?, auto: Bool, members: Set<ProcIdentity>)] = [:]
     /// Процессы, которым пользователь вернул приоритет поштучно: заново их не замедляем.
     private var exempt = Set<ProcIdentity>()
-    private var lastCoolingSample = Date.distantPast
-    private var hotStreak = 0
-    private var calmStreak: [pid_t: Int] = [:]
+    private(set) var cooling = CoolingPolicy()
+    @Published private(set) var requests: [ProcRow] = []
+    private var approvals = Set<ProcIdentity>()
+    private var declined = Set<ProcIdentity>()
+    private var releaseFailures = Set<pid_t>()
+    private var manualOverride = Set<ProcIdentity>()
+    private var lastUrgent = Date.distantPast
+    private var nextAction = Date.distantPast
+    private var lastControlError = Date.distantPast
     private var lastMenuBarUpdate = 0.0
 
     /// Сколько приложений автоохлаждение держит замедленными одновременно.
@@ -461,12 +111,35 @@ final class AppModel: ObservableObject {
     private init() {
         settings = AppSettings.load()
         sampler = Sampler(topology: topology)
+        archive.failure = { [weak self] in
+            self?.alert = tr("Local history unavailable. Check disk space and permissions.",
+                             "История недоступна. Проверьте свободное место и права на запись.")
+        }
+        control.onIssue = { [weak self] issue in
+            switch issue {
+            case .unreadable:
+                self?.alert = tr("Cannot read the recovery journal. Process controls are disabled.",
+                                 "Журнал восстановления недоступен. Управление процессами отключено.")
+            case .unsaved:
+                self?.alert = tr("Could not save process state. Check disk space and permissions.",
+                                 "Не удалось записать состояние процессов. Проверьте свободное место и права на запись.")
+            case .interrupted:
+                self?.alert = tr("A process change was interrupted. Review paused and slowed processes before restoring them manually.",
+                                 "Изменение процесса прервалось. Проверьте приостановленные и замедленные процессы перед ручным восстановлением.")
+            case .retry:
+                self?.alert = tr("Some processes could not be restored. Their journal entries were kept.",
+                                 "Не все процессы удалось восстановить. Их записи сохранены в журнале.")
+            }
+        }
         control.recover()
         // Старый журнал хранил голые pid: слать по ним сигналы нельзя.
         UserDefaults.standard.removeObject(forKey: "throttledPids")
         UserDefaults.standard.removeObject(forKey: "suspendedPids")
         sampler.onSnapshot = { [weak self] snapshot in
             MainActor.assumeIsolated { self?.ingest(snapshot) }
+        }
+        sampler.onThermalCheck = { [weak self] s in
+            MainActor.assumeIsolated { self?.trackHeat(s) }
         }
         sampler.onProcesses = { [weak self] list in
             MainActor.assumeIsolated { self?.ingest(processes: list) }
@@ -476,8 +149,8 @@ final class AppModel: ObservableObject {
                                                           object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.releaseFrontmost() }
         }
-        sampler.start(interval: settings.interval)
         updateDemand()
+        sampler.start(interval: settings.interval)
         keepAwake.apply(system: settings.keepAwake, display: settings.keepDisplayAwake)
         loginItem = LoginItem.enabled
         refreshLowPower()
@@ -490,59 +163,79 @@ final class AppModel: ObservableObject {
     }
 
     private var menuBarTitle: String {
+        if !settings.indicators.isEmpty {
+            return settings.indicators.compactMap { key -> String? in
+                switch key {
+                case "temp": return fmtTemp(latest.tempSoC)
+                case "cpu": return latest.hasCPULoad ? fmtPct(latest.cpuTotal) : "—"
+                case "gpu": return (latest.gpu.utilization ?? latest.gpuActive).map { "GPU " + fmtPct($0) } ?? "—"
+                case "mem": return latest.mem.total > 0 ? fmtBytes(latest.mem.used) : "—"
+                case "power": return fmtWatts(latest.powerSystem)
+                case "battery": return latest.battery.map { "\($0.percent)%" } ?? "—"
+                default: return nil
+                }
+            }.joined(separator: "  ")
+        }
         switch settings.menuBar {
-        case .tempCPU: return "\(fmtTemp(latest.tempSoC)) \(fmtPct(latest.cpuTotal))"
+        case .tempCPU: return "\(fmtTemp(latest.tempSoC)) \(latest.hasCPULoad ? fmtPct(latest.cpuTotal) : "—")"
         case .temp: return fmtTemp(latest.tempSoC)
-        case .cpu: return fmtPct(latest.cpuTotal)
+        case .cpu: return latest.hasCPULoad ? fmtPct(latest.cpuTotal) : "—"
         case .power: return fmtWatts(latest.powerSystem)
         case .icon: return ""
         }
     }
 
-    /// Значок в строке меню перерисовывает системный процесс — обновляем текст не чаще раза в 2 с.
+    /// В адаптивном режиме в фоне реже беспокоим системную строку меню.
     private func updateMenuBar(force: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard force || now - lastMenuBarUpdate >= 1.9 else { return }
+        let heat = MenuHeat.flag(temperature: latest.tempSoC, pressure: latest.thermalLevel,
+                                 threshold: settings.coolThreshold, previous: menuBar.heat)
+        guard force || heat != menuBar.heat || now - lastMenuBarUpdate >= (demand.slowMenu ? 4.9 : 1.9) else { return }
         let title = menuBarTitle
-        if menuBar.title != title {
-            menuBar.title = title
-            lastMenuBarUpdate = now
-        }
+        let previous = menuBar
+        menuBar.heat = heat
+        menuBar.colored = settings.colorTemperature
+        if settings.showTrend && latest.hasCPULoad {
+            var trend = menuBar.trend
+            trend.append(latest.cpuTotal)
+            menuBar.trend = Array(trend.suffix(16))
+        } else if !menuBar.trend.isEmpty { menuBar.trend = [] }
+        menuBar.title = title
+        if menuBar != previous { onMenuChange?(menuBar) }
+        lastMenuBarUpdate = now
     }
 
     private func updateDemand() {
-        let touched = !control.leases.isEmpty
-        sampler.setDemand(allSensors: windowVisible && page == .sensors,
-                          processes: windowVisible || popoverVisible || settings.autoCool || touched)
+        let capture = diagnostics.hot && diagnostics.events.first.map { latest.time.timeIntervalSince($0.peakTime) <= 6 } == true
+        let active = displaying
+        let next = SamplingDemand(
+            allSensors: active && page == .sensors,
+            showProcesses: popoverVisible || (active && (page == .overview || page == .processes || page == .diagnostics)),
+            detailed: capture || (active && (page == .processes || page == .diagnostics)),
+            memory: active && page == .memory,
+            automatic: settings.autoCool,
+            nearThreshold: cooling.stage.rawValue >= CoolingPolicy.Stage.elevated.rawValue,
+            managing: !control.leases.isEmpty || !throttledGroups.isEmpty || !requests.isEmpty ||
+                (windowVisible && page == .controls),
+            recording: recording,
+            idle: settings.adaptive && !active && !popoverVisible,
+            threshold: settings.coolThreshold)
+        guard demand != next else { return }
+        let park = demand.processes && !next.processes
+        demand = next
+        sampler.setDemand(next)
+        if park {
+            procs.removeAll()
+            processes.update([], throttled: 0, notify: false)
+            AppIcons.shared.prune(alive: [])
+        }
     }
 
-    private func ingest(_ s: Snapshot) {
-        if s.lowPower != latest.lowPower { refreshLowPower() }
-        latest = s
-        if let visibilityProbe { windowVisible = visibilityProbe() }
-        updateMenuBar()
-
-        var values = [Double](repeating: .nan, count: Metric.allCases.count)
-        func put(_ metric: Metric, _ value: Double?) {
-            if let value { values[metric.rawValue] = value }
-        }
-        put(.cpu, s.cpuTotal * 100)
-        put(.cpuP, s.cpuP * 100)
-        put(.cpuE, s.cpuE * 100)
-        put(.gpu, (s.gpu.utilization ?? s.gpuActive).map { $0 * 100 })
-        put(.tempCPU, s.tempCPU)
-        put(.tempGPU, s.tempGPU)
-        put(.powerSystem, s.powerSystem)
-        put(.memUsed, Double(s.mem.used) / 1_073_741_824)
-        put(.netIn, s.net.inRate)
-        put(.netOut, s.net.outRate)
-        put(.diskRead, s.disk.readRate)
-        put(.diskWrite, s.disk.writeRate)
-        sequence += 1
-        history.append(HistoryPoint(id: sequence, t: s.time, values: values))
-        let cutoff = s.time.addingTimeInterval(-15 * 60)
-        if let first = history.first, first.t < cutoff { history.removeAll { $0.t < cutoff } }
-
+    private func trackHeat(_ s: Snapshot) {
+        cooling.sample(at: s.time, temperature: s.tempSoC, pressure: s.thermalLevel,
+                       threshold: settings.coolThreshold, respondToPressure: settings.coolOnPressure,
+                       watts: s.powerSystem, gpuLoad: s.gpu.utilization ?? s.gpuActive)
+        if cooling.canRecover { manualOverride.removeAll(); declined.removeAll() }
         for reading in s.temps {
             if let range = extremes[reading.key] {
                 if reading.value < range.lowerBound || reading.value > range.upperBound {
@@ -552,47 +245,160 @@ final class AppModel: ObservableObject {
                 extremes[reading.key] = reading.value...reading.value
             }
         }
-        if windowVisible || popoverVisible { publish() }
+    }
+
+    private func ingest(_ s: Snapshot) {
+        if s.lowPower != latest.lowPower { refreshLowPower() }
+        latest = s
+        trackHeat(s)
+        if let visibilityProbe { windowVisible = visibilityProbe() }
+        if settings.autoCool && control.isOwner {
+            if cooling.stage == .critical && settings.coolNotify && s.time.timeIntervalSince(lastUrgent) >= 300 {
+                lastUrgent = s.time
+                Notifier.post(title: tr("High thermal load", "Сильный нагрев"),
+                              body: tr("Consider Low Power Mode.", "Можно включить энергосбережение."))
+            }
+            if cooling.limit > 0 && s.time >= nextAction {
+                nextAction = s.time.addingTimeInterval(2)
+                sampler.refreshIfNeeded()
+            }
+        }
+        updateMenuBar()
+
+        var values = [Double](repeating: .nan, count: Metric.allCases.count)
+        func put(_ metric: Metric, _ value: Double?) {
+            if let value { values[metric.rawValue] = value }
+        }
+        if s.hasCPULoad {
+            put(.cpu, s.cpuTotal * 100)
+            put(.cpuP, s.cpuP * 100)
+            put(.cpuE, s.cpuE * 100)
+        }
+        put(.chip, s.tempSoC)
+        put(.pressure, Double(s.thermalLevel))
+        put(.pFrequency, s.freqP)
+        put(.eFrequency, s.freqE)
+        put(.batteryTemp, s.tempBattery)
+        if let b = s.battery {
+            put(.batteryCharge, Double(b.percent))
+            if b.fullMah > 0 { put(.capacity, Double(b.fullMah)) }
+            if !b.external, let watts = b.watts, watts < 0 { put(.discharge, -watts) }
+        }
+        if s.cpuP >= 0.7, s.thermalLevel > 0, let f = s.freqP, let maxF = s.maxFreqP, maxF > 0 {
+            put(.freqGap, max(0, 100 * (1 - f / maxF)))
+        }
+        put(.cpuPower, s.powerCPU)
+        put(.gpuPower, s.powerGPU)
+        put(.gpu, (s.gpu.utilization ?? s.gpuActive).map { $0 * 100 })
+        put(.tempCPU, s.tempCPU)
+        put(.tempGPU, s.tempGPU)
+        put(.powerSystem, s.powerSystem)
+        if s.mem.total > 0 { put(.memUsed, Double(s.mem.used) / 1_073_741_824) }
+        if s.mem.swapAvailable { put(.swapUsed, Double(s.mem.swapUsed) / 1_048_576) }
+        put(.netIn, s.net.inRate)
+        put(.netOut, s.net.outRate)
+        put(.diskRead, s.disk.readRate)
+        put(.diskWrite, s.disk.writeRate)
+        sequence += 1
+        let point = HistoryPoint(id: sequence, t: s.time, values: values)
+        diagnostics.thermal(point, threshold: settings.coolThreshold)
+        diagnostics.expire(at: s.time)
+        if !memoryRises.isEmpty && s.time.timeIntervalSince(lastGrowth) > 30 { memoryRises = [] }
+        updateDemand()
+        history.append(point)
+        if control.isOwner && settings.historyEnabled { archive.submit { try $0.append(point) } }
+        if recording { session?.collect(point, cooling: coolingActive) }
+        if windowVisible && page == .history && s.time.timeIntervalSince(lastHistory) >= (period > 1440 ? 120 : 30) {
+            reloadHistory()
+        }
+
+        // The table has its own update stream. Publishing each sensor tick also
+        // invalidates the entire navigation split view, even on static pages.
+        if sequence == 1 || popoverVisible || (displaying && page != .processes && page != .settings) { publish() }
     }
 
     private func publish() {
         snap = latest
-        if windowVisible { rebuildChart() }
+        if displaying && [.overview,.cpu,.gpu,.memory,.disk,.network,.power].contains(page) { rebuildChart() }
     }
 
     private func visibilityChanged() {
+        if windowVisible { refreshUntil = 0 }
         updateDemand()
         if windowVisible || popoverVisible { publish() }
+        if windowVisible && page == .history { reloadHistory() }
+        if displaying && page == .processes { processes.objectWillChange.send() }
     }
 
     /// Точки для графиков: окно показа, прореженное до ~120 точек, чтобы монитор сам не грел чип.
+    private var chartRevision = -1
+    private var chartMinutes = 0
+
     private func rebuildChart() {
+        guard chartRevision != sequence || chartMinutes != settings.windowMinutes else { return }
+        chartRevision = sequence
+        chartMinutes = settings.windowMinutes
         let seconds = Double(settings.windowMinutes) * 60
         let start = latest.time.addingTimeInterval(-seconds)
-        let slice = history.drop { $0.t < start }
-        let bucket = max(1, Int((seconds / settings.interval / 120).rounded(.up)))
-        guard bucket > 1 else {
-            chart = Array(slice)
+        chart = chartBuckets(history.points(since: start, until: latest.time), seconds: seconds)
+    }
+
+    func reloadHistory() {
+        let end = latest.time, start = end.addingTimeInterval(-Double(period) * 60)
+        lastHistory = end
+        queryID += 1
+        let token = queryID
+        archive.submit { db in
+            var days: [Date: SampleSummary] = [:]
+            let points = try db.points(from: start, to: end) { day, summary in days[day, default: SampleSummary()].merge(summary) }
+            let daily = days
+            let sessions = try db.sessions()
+            DispatchQueue.main.async {
+                guard token == self.queryID else { return }
+                self.daily = daily
+                self.archived = points
+                self.recordings = sessions
+            }
+        }
+    }
+
+    func clearHistory() {
+        guard !recording && control.isOwner else { return }
+        diagnostics = Diagnostics()
+        memoryRises = []
+        history = LiveHistory()
+        chart = []
+        processHistory = ProcessHistory()
+        archive.submit { try $0.clear() }
+        reloadHistory()
+    }
+
+    func toggleRecording() {
+        guard control.isOwner else {
+            alert = tr("Another instance owns the journal.", "Журнал уже открыт другой копией приложения.")
             return
         }
-        var result: [HistoryPoint] = []
-        var group: [HistoryPoint] = []
-        func flush() {
-            guard let last = group.last else { return }
-            var values = [Double](repeating: .nan, count: last.values.count)
-            for i in values.indices {
-                let known = group.map { $0.values[i] }.filter { !$0.isNaN }
-                if !known.isEmpty { values[i] = known.reduce(0, +) / Double(known.count) }
+        if let finished = session {
+            session = nil
+            recording = false
+            if finished.measuredSeconds > 0 {
+                archive.submit { try $0.record(finished) }
+                reloadHistory()
             }
-            result.append(HistoryPoint(id: last.id / bucket, t: last.t, values: values))
-            group.removeAll(keepingCapacity: true)
+        } else {
+            session = Recording(start: Date())
+            recording = true
         }
-        for point in slice {
-            if let last = group.last, last.id / bucket != point.id / bucket { flush() }
-            group.append(point)
-        }
-        flush()
-        chart = result
+        updateDemand()
+    }
+
+    func exportSessions() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "HWMonitor-sessions.csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try Recording.csv(recordings).write(to: url, atomically: true, encoding: .utf8) }
+        catch { alert = error.localizedDescription }
     }
 
     func resetExtremes() {
@@ -603,24 +409,72 @@ final class AppModel: ObservableObject {
     // MARK: Процессы
 
     private func ingest(processes list: [ProcInfo]) {
+        guard demand.processes else { return }
         procs = list
-        control.prune()
-        AppIcons.shared.prune(alive: Set(list.flatMap { [$0.pid, $0.responsible] }))
-        let leaders = Dictionary(list.compactMap { p in p.identity.map { (p.pid, $0) } }, uniquingKeysWith: { a, _ in a })
-        let owners = Set(list.map(\.responsible))
-        throttledGroups = throttledGroups.filter { pid, group in
-            owners.contains(pid) && (group.leader == nil || leaders[pid] == nil || leaders[pid] == group.leader)
+        if !control.leases.isEmpty || control.needsSave { control.prune() }
+        var live = Set<pid_t>(minimumCapacity: list.count)
+        for p in list { live.insert(p.pid); live.insert(p.responsible) }
+        AppIcons.shared.prune(alive: live)
+        if !throttledGroups.isEmpty {
+            let leaders = Dictionary(list.compactMap { p in p.identity.map { (p.pid, $0) } }, uniquingKeysWith: { a, _ in a })
+            let owners = Set(list.map(\.responsible))
+            throttledGroups = throttledGroups.filter { pid, group in
+                guard owners.contains(pid) else { return false }
+                if let leader = group.leader, let active = leaders[pid] { return leader == active }
+                return !group.members.isDisjoint(with: list.compactMap { $0.responsible == pid ? $0.identity : nil })
+            }
         }
 
-        // Приложение могло запустить новые процессы — они тоже должны остаться на экономичных ядрах.
-        exempt.formIntersection(list.compactMap(\.identity))
-        for proc in list where proc.owned {
+        // Apply the group policy to new processes only while the same app is present.
+        if !exempt.isEmpty || !manualOverride.isEmpty || !approvals.isEmpty || !declined.isEmpty {
+            let current = Set(list.compactMap(\.identity))
+            exempt.formIntersection(current)
+            manualOverride.formIntersection(current)
+            approvals.formIntersection(current)
+            declined.formIntersection(current)
+        }
+        if !releaseFailures.isEmpty { releaseFailures.formIntersection(list.map(\.responsible)) }
+        for proc in list where !throttledGroups.isEmpty && proc.owned {
             guard let id = proc.identity, let group = throttledGroups[proc.responsible], !exempt.contains(id) else { continue }
-            control.adopt(id, auto: group.auto, since: group.since)
+            if group.auto {
+                guard !releaseFailures.contains(proc.responsible), settings.autoCool,
+                      let row = processes.grouped.first(where: { $0.mainPid == proc.responsible }),
+                      permitted(row) else { continue }
+            }
+            if !group.members.contains(id) { throttledGroups[proc.responsible]?.members.insert(id) }
             guard control.leases[id]?.background != true else { continue }
             _ = control.throttle(id, auto: group.auto)
         }
+        let orphaned = control.leases.values.filter { lease in
+            lease.auto && !throttledGroups.values.contains { $0.auto && $0.members.contains(lease.identity) }
+        }
+        if !orphaned.isEmpty { control.releaseBatch(orphaned.map(\.identity), automaticOnly: true) }
         rebuildRows()
+        let now = Date()
+        processHistory.begin(now)
+        for r in processes.grouped {
+            processHistory.append(r.id, cpu: r.hasCPU ? r.cpu : nil, gpu: r.gpu, bytes: r.hasMemory ? r.mem : nil, watts: r.hasPower ? r.power : nil, cached: r.cached)
+        }
+        for p in list {
+            processHistory.append("p" + p.sampleKey, cpu: p.hasCPU ? p.cpu : nil, gpu: p.gpu,
+                                  bytes: p.hasMemory ? p.mem : nil, watts: p.hasPower ? p.power : nil, cached: p.cached)
+        }
+        processHistory.finish()
+        if now.timeIntervalSince(lastGrowth) >= 15 || now < lastGrowth {
+            lastGrowth = now
+            memoryRises = processes.grouped.compactMap { r in
+                guard r.owned else { return nil }
+                return processHistory.traces[r.id]?.growth(now: now, id: r.id, name: r.name)
+            }.sorted { a, b in
+                if a.sustained != b.sustained { return a.sustained }
+                return a.megabytes > b.megabytes
+            }
+        }
+        diagnostics.report(processes.grouped.map {
+            AppLoad(id: $0.id, name: $0.name, cpu: $0.cpu, hasCPU: $0.hasCPU && !$0.cached, gpu: $0.gpu, watts: $0.power, cached: $0.cached)
+        }, at: now)
+        if displaying && page == .diagnostics { objectWillChange.send() }
+        if recording { session?.energy(processes.grouped.compactMap { $0.hasPower ? ($0.name, $0.power) : nil }, at: now) }
         evaluateCooling()
         updateDemand()
     }
@@ -628,31 +482,71 @@ final class AppModel: ObservableObject {
     private func rebuildRows() {
         var groups: [pid_t: [ProcInfo]] = [:]
         for proc in procs { groups[proc.owned ? proc.responsible : proc.pid, default: []].append(proc) }
-        processes.grouped = groups.map { row(owner: $0.key, members: $0.value, isGroup: true) }
-        processes.flat = procs.map { row(owner: $0.pid, members: [$0], isGroup: false) }
-        processes.throttledCount = control.leases.values.filter(\.background).count
-        processes.stoppedCount = procs.filter(\.stopped).count
+        let rows = groups.map { row(owner: $0.key, members: $0.value, isGroup: true) }
+        processes.update(rows, throttled: control.leases.values.filter(\.background).count,
+                         notify: displaying && page == .processes)
+    }
+
+    func memberRows(_ group: ProcRow) -> [ProcRow] {
+        let ids = Set(group.pids)
+        let members = procs.filter { ids.contains($0.pid) }
+        let children = Dictionary(grouping: members, by: \.parent)
+        var seen = Set<pid_t>()
+        var result: [ProcRow] = []
+        func add(_ member: ProcInfo, _ depth: Int) {
+            guard seen.insert(member.pid).inserted else { return }
+            var node = row(owner: member.pid, members: [member], isGroup: false)
+            node.depth = min(6, depth)
+            result.append(node)
+            if depth < 64 {
+                for child in children[member.pid] ?? [] { add(child, depth + 1) }
+            }
+        }
+        if let root = members.first(where: { $0.pid == group.mainPid }) { add(root, 1) }
+        for p in members where !ids.contains(p.parent) { add(p, 1) }
+        for p in members where !seen.contains(p.pid) { add(p, 1) }
+        return result
+    }
+
+    func flatProcessRows() -> [ProcRow] {
+        procs.map { row(owner: $0.pid, members: [$0], isGroup: false) }
     }
 
     private func row(owner: pid_t, members: [ProcInfo], isGroup: Bool) -> ProcRow {
         let lead = members.first { $0.pid == owner } ?? members[0]
         var name = lead.name
-        if isGroup, let appName = AppIcons.shared.info(owner).name { name = appName }
-        let cpu = members.reduce(0) { $0 + $1.cpu }
-        let known = members.filter { $0.pShare >= 0 && $0.cpu > 0 }
-        let knownCPU = known.reduce(0) { $0 + $1.cpu }
-        let pShare = knownCPU > 0 ? known.reduce(0) { $0 + $1.pShare * $1.cpu } / knownCPU : -1
-        let pids = members.map(\.pid)
-        let targets = members.compactMap(\.identity)
+        if isGroup, lead.owned, let appName = AppIcons.shared.name(owner) { name = appName }
+        var cpu = 0.0, power = 0.0, knownCPU = 0.0, weighted = 0.0
+        var memory: UInt64 = 0
+        var gpu: Double?
+        var pids: [pid_t] = []
+        var targets: [ProcIdentity] = []
+        pids.reserveCapacity(members.count)
+        targets.reserveCapacity(members.count)
+        for p in members {
+            pids.append(p.pid)
+            if p.owned, let target = p.identity { targets.append(target) }
+            cpu += p.cpu
+            power += p.power
+            memory += p.mem
+            if let value = p.gpu { gpu = (gpu ?? 0) + value }
+            if p.pShare >= 0 && p.cpu > 0 { weighted += p.pShare * p.cpu; knownCPU += p.cpu }
+        }
+        let pShare = knownCPU > 0 ? weighted / knownCPU : -1
         let slowed = !targets.isEmpty && targets.allSatisfy { control.leases[$0]?.background == true }
-        return ProcRow(id: (isGroup ? "g" : "p") + String(owner), mainPid: owner, isGroup: isGroup, name: name,
-                       pids: pids, cpu: cpu, mem: members.reduce(0) { $0 + $1.mem },
-                       power: members.reduce(0) { $0 + $1.power }, pShare: pShare, owned: lead.owned,
+        let key = (isGroup ? "g\(owner)/" : "p") + lead.sampleKey
+        return ProcRow(id: key, mainPid: owner, isGroup: isGroup, name: name,
+                       pids: pids, cpu: cpu, mem: memory,
+                       power: power, pShare: pShare, owned: lead.owned,
                        throttled: isGroup && throttledGroups[owner] != nil || slowed,
-                       stopped: members.allSatisfy(\.stopped), targets: targets)
+                       stopped: members.allSatisfy(\.stopped), targets: targets,
+                       gpu: gpu, hasCPU: members.contains(where: \.hasCPU),
+                       hasMemory: members.contains(where: \.hasMemory), hasPower: members.contains(where: \.hasPower),
+                       cached: members.contains(where: \.cached), parent: lead.parent)
     }
 
     func setThrottled(_ row: ProcRow, _ on: Bool) {
+        if on { manualOverride.subtract(row.targets) } else { manualOverride.formUnion(row.targets) }
         report(on ? applyThrottle(row, auto: false) : releaseThrottle(row), row)
         rebuildRows()
         updateDemand()
@@ -667,19 +561,25 @@ final class AppModel: ObservableObject {
         guard !isProtected(row) else { return [.protected] }
         exempt.subtract(row.targets)
         let results = row.targets.map { control.throttle($0, auto: auto) }
-        if row.isGroup, results.contains(.done) || (!auto && results.contains(.already)) {
-            throttledGroups[row.mainPid] = (row.targets.first { $0.pid == row.mainPid }, auto, throttledGroups[row.mainPid]?.since ?? Date().addingTimeInterval(-1))
+        if row.isGroup, results.contains(.done) || (!auto && row.targets.contains { control.leases[$0]?.background == true }) {
+            throttledGroups[row.mainPid] = (row.targets.first { $0.pid == row.mainPid }, auto, Set(row.targets))
         }
         return results
     }
 
     private func releaseThrottle(_ row: ProcRow) -> [ActionResult] {
+        let results = control.releaseBatch(row.targets)
         if row.isGroup {
-            throttledGroups[row.mainPid] = nil
+            if results.contains(where: \.isFailure) {
+                if throttledGroups[row.mainPid]?.auto == true { releaseFailures.insert(row.mainPid) }
+            } else {
+                throttledGroups[row.mainPid] = nil
+            }
         } else {
             exempt.formUnion(row.targets)
         }
-        return row.targets.map { control.unthrottle($0) }
+        coolingActive = !autoOwners.isEmpty
+        return results
     }
 
     func setSuspended(_ row: ProcRow, _ on: Bool) {
@@ -704,7 +604,9 @@ final class AppModel: ObservableObject {
                 return
             }
             // Приостановленное приложение не услышит просьбу закрыться.
-            row.targets.forEach { control.resumeOwn($0) }
+            let resumed = row.targets.map { control.resumeOwn($0) }
+            if resumed.contains(where: \.isFailure) { report(resumed, row); return }
+            if let refusal = control.validate(main) { report([refusal], row); return }
             if NSRunningApplication(processIdentifier: main.pid)?.terminate() != true {
                 report([control.terminate(main, force: false)], row)
             }
@@ -716,6 +618,7 @@ final class AppModel: ObservableObject {
     private func report(_ results: [ActionResult], _ row: ProcRow) {
         let bad = results.filter { $0 == .protected || $0 == .denied || $0 == .failed || $0 == .mismatch }
         guard !bad.isEmpty else { return }
+        if control.needsSave && alert != nil { return }
         if !control.isOwner {
             alert = tr("Another copy of HWMonitor is running and controls processes. Quit it first.",
                        "Запущена ещё одна копия HWMonitor, и процессами управляет она. Сначала закройте её.")
@@ -730,10 +633,17 @@ final class AppModel: ObservableObject {
 
     /// Возвращает обычный приоритет всем замедленным процессам.
     func releaseAllThrottled() {
-        for id in Array(control.leases.keys) { control.release(id) }
-        throttledGroups.removeAll()
-        calmStreak.removeAll()
-        coolingActive = false
+        manualOverride.formUnion(control.leases.keys)
+        let result = control.releaseBatch(Array(control.leases.keys))
+        if result.contains(where: \.isFailure) {
+            alert = tr("Some priorities could not be restored. Failed actions remain in the journal.",
+                       "Часть приоритетов вернуть не удалось. Неудачные действия остались в журнале.")
+        }
+        throttledGroups = throttledGroups.filter { pid, _ in
+            processes.grouped.contains { row in row.mainPid == pid && row.targets.contains { control.leases[$0]?.background == true } }
+        }
+        releaseFailures.formUnion(autoOwners)
+        coolingActive = !autoOwners.isEmpty
         rebuildRows()
         updateDemand()
     }
@@ -744,109 +654,130 @@ final class AppModel: ObservableObject {
         Set(throttledGroups.filter { $0.value.auto }.keys)
     }
 
+    private func key(_ row: ProcRow) -> String { row.name.lowercased() }
+
+    func rule(for row: ProcRow) -> AppRule { settings.rules[key(row)] ?? AppRule() }
+
+    func setRule(_ rule: AppRule, for row: ProcRow) {
+        settings.rules[key(row)] = rule == AppRule() ? nil : rule
+    }
+
+    private func permitted(_ row: ProcRow, checkApproval: Bool = true) -> Bool {
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let active = row.mainPid == front || front.map(row.pids.contains) == true
+        if settings.coolSpareFrontmost && active { return false }
+        if settings.coolExclusions.split(separator: ",").contains(where: {
+            $0.trimmingCharacters(in: .whitespaces).lowercased() == key(row)
+        }) { return false }
+        return rule(for: row).permits(front: active, battery: latest.battery.map { !$0.external },
+                                       approved: !checkApproval || !approvals.isDisjoint(with: row.targets))
+    }
+
+    func answer(_ row: ProcRow, allow: Bool) {
+        if allow { approvals.formUnion(row.targets) } else { declined.formUnion(row.targets) }
+        requests.removeAll { $0.mainPid == row.mainPid }
+        sampler.refreshProcesses()
+    }
+
     private func evaluateCooling() {
         guard settings.autoCool else {
             if coolingActive || !autoOwners.isEmpty { releaseAuto() }
             return
         }
-        // Проходы по процессам бывают и внеочередными: один замер температуры дважды не считаем.
-        guard latest.time != lastCoolingSample else { return }
-        lastCoolingSample = latest.time
-
-        let temp = latest.tempSoC
-        let pressured = settings.coolOnPressure && latest.thermalLevel >= 1
-        let hot = (temp.map { $0 >= settings.coolThreshold } ?? false) || pressured
-        hotStreak = hot ? hotStreak + 1 : 0
-        let reading = temp.map { fmtTemp($0) } ?? tr("thermal pressure", "тепловое давление")
-
-        // Два замера подряд, чтобы не реагировать на короткий всплеск; при сильном перегреве — сразу:
-        // без вентилятора чип набирает десятки градусов за секунды.
-        let overheated = temp.map { $0 >= settings.coolThreshold + 10 } ?? false
-        if hotStreak >= 2 || (hot && overheated) {
-            var slowed: [String] = []
-            for row in coolingCandidates() where autoOwners.count < AppModel.autoLimit {
-                if applyThrottle(row, auto: true).contains(.done) { slowed.append(row.name) }
+        guard control.isOwner else {
+            if events.isEmpty { log(tr("Process control unavailable. Check for another instance.", "Управление недоступно. Проверьте, не запущена ли другая копия.")) }
+            return
+        }
+        let reading = latest.tempSoC.map { fmtTemp($0) } ?? thermalTitle(latest.thermalLevel)
+        let now = latest.time
+        guard abs(now.timeIntervalSinceNow) < 5 else { return }
+        let owners = autoOwners
+        cooling.prune(owners)
+        for row in processes.grouped where owners.contains(row.mainPid) {
+            let below = row.hasCPU && !row.cached && row.cpu < (rule(for: row).minimumCPU ?? settings.coolMinCPU)
+            if releaseFailures.contains(row.mainPid) || !permitted(row) ||
+                cooling.mayRelease(row.mainPid, lowLoad: below || latest.tempSoC == nil, now: now) {
+                releaseAutoRow(row, reading: reading)
             }
-            if !slowed.isEmpty {
-                let names = slowed.joined(separator: ", ")
-                log(tr("\(reading): slowed down \(names)", "\(reading): замедлены \(names)"))
-                if settings.coolNotify {
-                    Notifier.post(title: tr("Auto-cooling: \(reading)", "Автоохлаждение: \(reading)"),
-                                  body: tr("Moved to efficiency cores: \(names).", "Переведены на экономичные ядра: \(names)."))
+        }
+        var pending: [ProcRow] = []
+        if cooling.limit > autoOwners.count {
+            let candidates = processes.grouped.filter { $0.owned && $0.hasCPU && !$0.cached && !$0.throttled && !$0.stopped &&
+                !$0.targets.isEmpty && !$0.pids.contains(getpid()) &&
+                $0.cpu >= (rule(for: $0).minimumCPU ?? settings.coolMinCPU) &&
+                manualOverride.isDisjoint(with: $0.targets) && exempt.isDisjoint(with: $0.targets) &&
+                declined.isDisjoint(with: $0.targets) && permitted($0, checkApproval: false) && !isProtected($0)
+            }.sorted { ($0.power, $0.cpu) > ($1.power, $1.cpu) }
+            for row in candidates {
+                guard autoOwners.count < min(cooling.limit, AppModel.autoLimit) else { break }
+                if !permitted(row) { pending.append(row); continue }
+                let results = applyThrottle(row, auto: true)
+                if results.contains(where: \.isFailure), now.timeIntervalSince(lastControlError) > 15 {
+                    lastControlError = now
+                    log(tr("Could not lower priority for all processes of \(row.name)", "Не все процессы \(row.name) удалось замедлить"))
+                }
+                if results.contains(.done) {
+                    let msg = tr("\(reading) · lowered priority for \(row.name)", "\(reading) · снижен приоритет \(row.name)")
+                    log(msg)
+                    if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: msg) }
                 }
             }
         }
-
-        // Приоритет возвращаем, когда приложение закончило тяжёлую работу.
-        // Просто по остыванию возвращать нельзя: нагрузка тут же раскалит чип снова.
-        // Без показаний датчика и без давления держать приложения замедленными тоже не за что.
-        let cooled = (temp.map { $0 <= settings.coolThreshold - 10 } ?? true) && latest.thermalLevel == 0
-        var released: [String] = []
-        for row in processes.grouped where autoOwners.contains(row.mainPid) {
-            let calm = cooled && (temp == nil || row.cpu < settings.coolMinCPU)
-            calmStreak[row.mainPid] = calm ? (calmStreak[row.mainPid] ?? 0) + 1 : 0
-            if (calmStreak[row.mainPid] ?? 0) >= 3 {
-                releaseAutoRow(row)
-                released.append(row.name)
-            }
+        if requests.isEmpty && !pending.isEmpty && settings.coolNotify {
+            Notifier.post(title: tr("Cooling request", "Запрос на замедление"),
+                          body: tr("Review the request in Cooling.", "Запрос доступен в разделе «Охлаждение»."))
         }
-        calmStreak = calmStreak.filter { autoOwners.contains($0.key) }
-        noteReleased(released, reading)
-        releaseFrontmost()
-        coolingActive = !autoOwners.isEmpty
-        rebuildRows()
+        if requests != pending { requests = pending }
+        let current = autoOwners
+        if coolingActive != !current.isEmpty { coolingActive = !current.isEmpty }
+        if current != owners { rebuildRows() }
     }
 
-    private func releaseAutoRow(_ row: ProcRow) {
-        for id in row.targets where control.leases[id]?.auto == true { control.release(id) }
+    private func releaseAutoRow(_ row: ProcRow, reading: String) {
+        let targets = Array((throttledGroups[row.mainPid]?.members ?? []).union(row.targets))
+        let result = control.releaseBatch(targets, automaticOnly: true)
+        if result.contains(where: \.isFailure) || row.targets.contains(where: { control.leases[$0]?.auto == true }) {
+            if releaseFailures.insert(row.mainPid).inserted {
+                log(tr("Failed to restore \(row.name), retry pending", "Не удалось вернуть приоритет \(row.name), повторим попытку"))
+            }
+            return
+        }
         throttledGroups[row.mainPid] = nil
-        calmStreak[row.mainPid] = nil
+        releaseFailures.remove(row.mainPid)
+        approvals.subtract(row.targets)
+        cooling.released(row.mainPid, now: latest.time)
+        if result.contains(.done) {
+            let note = tr("\(reading) · priority restored for \(row.name)", "\(reading) · приоритет \(row.name) восстановлен")
+            log(note)
+            if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
+        }
     }
 
     private func releaseFrontmost() {
-        guard settings.coolSpareFrontmost, let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
-        var released: [String] = []
-        for row in processes.grouped where autoOwners.contains(row.mainPid) && (row.mainPid == front || row.pids.contains(front)) {
-            releaseAutoRow(row)
-            released.append(row.name)
+        let owners = autoOwners
+        guard !owners.isEmpty else { return }
+        for row in processes.grouped where owners.contains(row.mainPid) && !permitted(row) {
+            releaseAutoRow(row, reading: fmtTemp(latest.tempSoC))
         }
-        guard !released.isEmpty else { return }
-        noteReleased(released, fmtTemp(latest.tempSoC))
         coolingActive = !autoOwners.isEmpty
         rebuildRows()
     }
 
-    private func noteReleased(_ names: [String], _ reading: String) {
-        guard !names.isEmpty else { return }
-        let list = names.joined(separator: ", ")
-        let note = tr("\(reading): priority restored — \(list)", "\(reading): приоритет возвращён — \(list)")
-        log(note)
-        if settings.coolNotify { Notifier.post(title: tr("Auto-cooling", "Автоохлаждение"), body: note) }
-    }
-
-    private func coolingCandidates() -> [ProcRow] {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let excluded = Set(settings.coolExclusions.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
-        return processes.grouped
-            .filter { row in
-                row.owned && !row.throttled && !row.stopped && row.cpu >= settings.coolMinCPU
-                    && !row.targets.isEmpty
-                    && !row.pids.contains(getpid())
-                    && !(settings.coolSpareFrontmost && (row.mainPid == front || front.map(row.pids.contains) == true))
-                    && !isProtected(row)
-                    && !excluded.contains(row.name.lowercased())
-            }
-            .sorted { $0.cpu > $1.cpu }
-    }
-
-    /// Снимает всё, что замедлило автоохлаждение; ручные замедления не трогает.
     private func releaseAuto() {
-        for (id, lease) in control.leases where lease.auto { control.release(id) }
-        throttledGroups = throttledGroups.filter { !$0.value.auto }
-        coolingActive = false
-        hotStreak = 0
-        calmStreak.removeAll()
+        let targets = control.leases.values.filter(\.auto).map(\.identity)
+        let results = control.releaseBatch(targets, automaticOnly: true)
+        if results.contains(where: \.isFailure) {
+            if releaseFailures.isEmpty { log(tr("Priority restoration pending", "Не все приоритеты восстановлены")) }
+            releaseFailures.formUnion(autoOwners)
+        } else {
+            throttledGroups = throttledGroups.filter { !$0.value.auto }
+            releaseFailures.removeAll()
+        }
+        coolingActive = !autoOwners.isEmpty
+        cooling = CoolingPolicy()
+        requests = []
+        approvals.removeAll()
+        declined.removeAll()
         rebuildRows()
     }
 
@@ -858,39 +789,74 @@ final class AppModel: ObservableObject {
 
     // MARK: Питание и настройки
 
+    private var powerRevision = 0
+
     func refreshLowPower() {
-        DispatchQueue.global(qos: .utility).async {
-            let value = PowerMode.read()
-            DispatchQueue.main.async { self.lowPower = value }
+        guard !lowPowerBusy else { return }
+        powerRevision += 1
+        let request = powerRevision
+        Task {
+            let value = await PowerMode.current()
+            if request == powerRevision { lowPower = value }
         }
     }
 
-    /// Меняет режим энергосбережения; nil — источник питания не трогаем.
-    func setLowPower(battery: Bool?, ac: Bool?) {
-        let b = battery == lowPower.battery ? nil : battery
-        let a = ac == lowPower.ac ? nil : ac
-        guard b != nil || a != nil, !lowPowerBusy else { return }
+    func setLowPower(battery: Bool?, ac: Bool?, onSuccess: (() -> Void)? = nil) {
+        guard !lowPowerBusy else { return }
+        powerRevision += 1
         lowPowerBusy = true
-        PowerMode.set(battery: b, ac: a) { [weak self] outcome in
-            guard let self else { return }
-            self.lowPowerBusy = false
-            if case .failed(let message) = outcome {
-                self.alert = tr("Couldn't change Low Power Mode.\n\(message)", "Не удалось изменить режим энергосбережения.\n\(message)")
+        Task {
+            defer { lowPowerBusy = false }
+            let old = await PowerMode.current()
+            lowPower = old
+            guard old.known else {
+                alert = tr("Cannot verify current power mode.", "Не удалось проверить режим питания.")
+                return
             }
-            self.refreshLowPower()
+            let target = old.changing(battery: battery, ac: ac)
+            if old == target { onSuccess?(); return }
+            let outcome = await PowerMode.change(from: old, to: target)
+            let current = await PowerMode.current()
+            lowPower = current
+            var success = false, cancelled = false
+            if case .done = outcome { success = true }
+            if case .cancelled = outcome { cancelled = true }
+            switch PowerDecision.verify(old: old, target: target, actual: current, success: success, cancelled: cancelled) {
+            case .commit: onSuccess?()
+            case .cancel: break
+            case .fail:
+                alert = tr("Could not verify power settings. Local profile unchanged.",
+                           "Не удалось подтвердить режим питания. Локальный профиль не изменен.")
+            case .rollback:
+                let restore = current.changing(battery: old.battery == target.battery ? nil : old.battery,
+                                               ac: old.ac == target.ac ? nil : old.ac)
+                _ = await PowerMode.change(from: current, to: restore)
+                lowPower = await PowerMode.current()
+                alert = lowPower == restore
+                    ? tr("Power change failed. Previous settings restored.", "Не удалось включить профиль. Прежние настройки восстановлены.")
+                    : tr("Check Low Power Mode in System Settings. Rollback failed.",
+                         "Не удалось вернуть режим питания. Проверьте системные настройки.")
+            }
         }
     }
 
     var activeProfile: Profile? {
-        let lowBoth = lowPower.battery && lowPower.ac
+        guard lowPower.known else { return nil }
+        let lowBoth = (!lowPower.hasBattery || lowPower.battery) && lowPower.ac
         let lowNone = !lowPower.battery && !lowPower.ac
-        if lowBoth, settings.autoCool, settings.coolThreshold == 70 { return .cool }
-        if lowNone, settings.autoCool, settings.coolThreshold == 85, !settings.keepAwake { return .balanced }
+        if lowBoth, settings.autoCool, settings.coolThreshold == 70, settings.coolMinCPU == 15, !settings.keepAwake { return .cool }
+        if lowNone, settings.autoCool, settings.coolThreshold == 85, settings.coolMinCPU == 25, !settings.keepAwake { return .balanced }
         if lowNone, !settings.autoCool, settings.keepAwake { return .full }
         return nil
     }
 
     func apply(_ profile: Profile) {
+        setLowPower(battery: profile.lowPower, ac: profile.lowPower) { [weak self] in
+            self?.commitProfile(profile)
+        }
+    }
+
+    private func commitProfile(_ profile: Profile) {
         var s = settings
         switch profile {
         case .cool:
@@ -908,7 +874,6 @@ final class AppModel: ObservableObject {
             s.keepAwake = true
         }
         settings = s
-        setLowPower(battery: profile.lowPower, ac: profile.lowPower)
     }
 
     func setLoginItem(_ on: Bool) {
@@ -923,14 +888,21 @@ final class AppModel: ObservableObject {
     private func settingsChanged(from old: AppSettings) {
         settings.save()
         if settings.interval != old.interval { sampler.start(interval: settings.interval) }
-        if settings.menuBar != old.menuBar { updateMenuBar(force: true) }
-        if settings.autoCool != old.autoCool { updateDemand() }
+        if settings.menuBar != old.menuBar || settings.indicators != old.indicators || settings.colorTemperature != old.colorTemperature || settings.showTrend != old.showTrend || settings.coolThreshold != old.coolThreshold { updateMenuBar(force: true) }
+        if !settings.historyEnabled && old.historyEnabled { archive.submit { try $0.flush() } }
+        if settings.coolThreshold != old.coolThreshold || settings.autoCool != old.autoCool || settings.coolOnPressure != old.coolOnPressure { cooling = CoolingPolicy() }
+        if settings.rules != old.rules || settings.coolExclusions != old.coolExclusions ||
+            settings.coolSpareFrontmost != old.coolSpareFrontmost {
+            approvals.removeAll()
+            releaseFrontmost()
+        }
         if settings.windowMinutes != old.windowMinutes || settings.interval != old.interval { rebuildChart() }
         if settings.keepAwake != old.keepAwake || settings.keepDisplayAwake != old.keepDisplayAwake {
             keepAwake.apply(system: settings.keepAwake, display: settings.keepDisplayAwake)
         }
         if settings.autoCool, settings.coolNotify, !(old.autoCool && old.coolNotify) { Notifier.requestAuthorization() }
         if !settings.autoCool, old.autoCool { releaseAuto() }
+        updateDemand()
     }
 
     // MARK: Завершение работы
@@ -938,6 +910,8 @@ final class AppModel: ObservableObject {
     /// Замедленные и приостановленные процессы нельзя бросать в таком виде, когда монитор закрывается.
     func shutdown() {
         control.restoreAll()
+        if let session, session.measuredSeconds > 0 { archive.submit { try $0.record(session) } }
+        archive.finish()
         keepAwake.apply(system: false, display: false)
     }
 }

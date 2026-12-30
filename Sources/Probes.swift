@@ -109,12 +109,14 @@ struct MemSample {
     var wired: UInt64 = 0
     var compressed: UInt64 = 0
     var cached: UInt64 = 0
+    var swapAvailable = false
     var swapUsed: UInt64 = 0
     var swapTotal: UInt64 = 0
-    var pressure = 1   // 1 норма, 2 предупреждение, 4 критично
+    var pressure: Int?   // 1 норма, 2 предупреждение, 4 критично
 
     var used: UInt64 { app + wired + compressed }
     var free: UInt64 { total > used + cached ? total - used - cached : 0 }
+    var availableEstimate: UInt64 { total > used ? total - used : 0 }
     var usedFraction: Double { total > 0 ? Double(used) / Double(total) : 0 }
 }
 
@@ -141,13 +143,17 @@ final class MemoryReader {
             result.compressed = UInt64(stats.compressor_page_count) * page
             result.cached = (UInt64(stats.external_page_count) + purgeable) * page
         }
+        if kr != KERN_SUCCESS { result.total = 0 }
         var swap = xsw_usage()
         var size = MemoryLayout<xsw_usage>.size
         if sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0 {
+            result.swapAvailable = true
             result.swapUsed = swap.xsu_used
             result.swapTotal = swap.xsu_total
         }
-        result.pressure = sysctlInt("kern.memorystatus_vm_pressure_level") ?? 1
+        if let level = sysctlInt("kern.memorystatus_vm_pressure_level"), [1, 2, 4].contains(level) {
+            result.pressure = level
+        }
         return result
     }
 }
@@ -159,8 +165,8 @@ struct GPUSample {
     var utilization: Double?   // 0...1
     var renderer: Double?
     var tiler: Double?
-    var memInUse: UInt64 = 0
-    var memAllocated: UInt64 = 0
+    var memInUse: UInt64?
+    var memAllocated: UInt64?
 }
 
 func readGPU() -> GPUSample {
@@ -177,8 +183,8 @@ func readGPU() -> GPUSample {
         result.utilization = percent("Device Utilization %")
         result.renderer = percent("Renderer Utilization %")
         result.tiler = percent("Tiler Utilization %")
-        result.memInUse = (stats["In use system memory"] as? NSNumber)?.uint64Value ?? 0
-        result.memAllocated = (stats["Alloc system memory"] as? NSNumber)?.uint64Value ?? 0
+        result.memInUse = (stats["In use system memory"] as? NSNumber)?.uint64Value
+        result.memAllocated = (stats["Alloc system memory"] as? NSNumber)?.uint64Value
         if let model = registryProperty(service, "model") as? String { result.name = model }
         break
     }
@@ -190,13 +196,17 @@ func readGPU() -> GPUSample {
 struct DiskSample {
     var total: UInt64 = 0
     var available: UInt64 = 0
-    var readRate = 0.0    // байт/с
-    var writeRate = 0.0
+    var readRate: Double?    // байт/с
+    var writeRate: Double?
     var used: UInt64 { total > available ? total - available : 0 }
 }
 
 final class DiskReader {
-    private var previous: (read: UInt64, written: UInt64)?
+    struct Counters {
+        let read: UInt64
+        let written: UInt64
+    }
+    private var previous: [UInt64: Counters] = [:]
     private var previousTime = 0.0
     private var capacity: (total: UInt64, available: UInt64) = (0, 0)
     private var pass = 0
@@ -206,36 +216,46 @@ final class DiskReader {
         // Свободное место меняется медленно — пересчитываем раз в 10 тиков.
         if pass % 10 == 0 {
             let home = URL(fileURLWithPath: NSHomeDirectory())
-            if let values = try? home.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]) {
-                capacity = (UInt64(values.volumeTotalCapacity ?? 0),
-                            UInt64(max(0, values.volumeAvailableCapacityForImportantUsage ?? 0)))
-            }
+            if let values = try? home.resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]),
+               let total = values.volumeTotalCapacity, total > 0, let available = values.volumeAvailableCapacityForImportantUsage {
+                capacity = (UInt64(total), UInt64(max(0, available)))
+            } else { capacity = (0, 0) }
         }
         pass += 1
         result.total = capacity.total
         result.available = capacity.available
 
-        var read: UInt64 = 0
-        var written: UInt64 = 0
+        var counters: [UInt64: Counters] = [:]
         var iterator: io_iterator_t = 0
         if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"), &iterator) == KERN_SUCCESS {
             while case let service = IOIteratorNext(iterator), service != 0 {
-                if let stats = registryProperty(service, "Statistics") as? [String: Any] {
-                    read += (stats["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-                    written += (stats["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
-                }
-                IOObjectRelease(service)
+                defer { IOObjectRelease(service) }
+                var id: UInt64 = 0
+                guard IORegistryEntryGetRegistryEntryID(service, &id) == KERN_SUCCESS,
+                      let stats = registryProperty(service, "Statistics") as? [String: Any],
+                      let read = (stats["Bytes (Read)"] as? NSNumber)?.uint64Value,
+                      let written = (stats["Bytes (Write)"] as? NSNumber)?.uint64Value else { continue }
+                counters[id] = Counters(read: read, written: written)
             }
             IOObjectRelease(iterator)
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let prev = previous, now > previousTime, read >= prev.read, written >= prev.written {
-            let dt = now - previousTime
-            result.readRate = Double(read - prev.read) / dt
-            result.writeRate = Double(written - prev.written) / dt
+        let rates = update(counters, at: ProcessInfo.processInfo.systemUptime)
+        result.readRate = rates?.read
+        result.writeRate = rates?.write
+        return result
+    }
+
+    // A newly attached or temporarily unreadable drive starts a fresh baseline.
+    func update(_ current: [UInt64: Counters], at now: Double) -> (read: Double, write: Double)? {
+        defer { previous = current; previousTime = now }
+        let dt = now - previousTime
+        guard dt > 0 else { return nil }
+        var result: (read: Double, write: Double)?
+        for (id, value) in current {
+            guard let old = previous[id], value.read >= old.read, value.written >= old.written else { continue }
+            result = ((result?.read ?? 0) + Double(value.read - old.read) / dt,
+                      (result?.write ?? 0) + Double(value.written - old.written) / dt)
         }
-        previous = (read, written)
-        previousTime = now
         return result
     }
 }
@@ -243,8 +263,8 @@ final class DiskReader {
 // MARK: - Сеть
 
 struct NetSample {
-    var inRate = 0.0    // байт/с
-    var outRate = 0.0
+    var inRate: Double?    // байт/с
+    var outRate: Double?
     var totalIn: UInt64 = 0   // с запуска монитора
     var totalOut: UInt64 = 0
 }
@@ -258,7 +278,10 @@ final class NetReader {
     func sample() -> NetSample {
         var current: [String: (rx: UInt32, tx: UInt32)] = [:]
         var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0 else { return NetSample() }
+        guard getifaddrs(&list) == 0 else {
+            previous.removeAll()
+            return NetSample(totalIn: totalIn, totalOut: totalOut)
+        }
         defer { freeifaddrs(list) }
         var cursor = list
         while let item = cursor {
@@ -272,6 +295,7 @@ final class NetReader {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
+        var measured = false
         var deltaIn: UInt64 = 0
         var deltaOut: UInt64 = 0
         for (name, new) in current {
@@ -279,11 +303,13 @@ final class NetReader {
             // Счётчики 32-битные и переполняются на 4 ГБ — вычитаем с переносом.
             // Скачок больше половины диапазона — это сброс счётчика (интерфейс переподключился), а не переполнение.
             let rx = new.rx &- old.rx, tx = new.tx &- old.tx
-            deltaIn += rx < 1 << 31 ? UInt64(rx) : 0
-            deltaOut += tx < 1 << 31 ? UInt64(tx) : 0
+            guard rx < 1 << 31, tx < 1 << 31 else { continue }
+            measured = true
+            deltaIn += UInt64(rx)
+            deltaOut += UInt64(tx)
         }
         var result = NetSample()
-        if previousTime > 0, now > previousTime {
+        if measured, previousTime > 0, now > previousTime {
             let dt = now - previousTime
             result.inRate = Double(deltaIn) / dt
             result.outRate = Double(deltaOut) / dt
@@ -305,18 +331,21 @@ struct BatterySample {
     var charging = false
     var external = false
     var full = false
-    var cycles = 0
+    var cycles: Int?
     var designCycles = 0
     var designMah = 0
     var fullMah = 0
     var remainingMah = 0
-    var volts = 0.0
-    var amps = 0.0             // меньше нуля — разряд
+    var volts: Double?
+    var amps: Double?             // меньше нуля — разряд
     var minutesLeft: Int?      // до разряда либо до полного заряда
     var adapterWatts: Int?
     var adapterName: String?
 
-    var watts: Double { volts * amps }
+    var watts: Double? {
+        guard let volts, let amps else { return nil }
+        return volts * amps
+    }
     var health: Double? {
         designMah > 0 && fullMah > 0 ? min(1, Double(fullMah) / Double(designMah)) : nil
     }
@@ -329,16 +358,17 @@ func readBattery() -> BatterySample? {
     func int(_ key: String) -> Int? { (registryProperty(service, key) as? NSNumber)?.intValue }
     func bool(_ key: String) -> Bool { (registryProperty(service, key) as? NSNumber)?.boolValue ?? false }
 
-    guard let percent = int("CurrentCapacity") else { return nil }
+    guard let percent = int("CurrentCapacity"), (0...100).contains(percent),
+          let external = registryProperty(service, "ExternalConnected") as? NSNumber else { return nil }
     var result = BatterySample()
     result.percent = percent
     result.charging = bool("IsCharging")
-    result.external = bool("ExternalConnected")
+    result.external = external.boolValue
     result.full = bool("FullyCharged")
-    result.cycles = int("CycleCount") ?? 0
+    result.cycles = int("CycleCount")
     result.designCycles = int("DesignCycleCount9C") ?? 0
-    result.volts = Double(int("Voltage") ?? 0) / 1000
-    result.amps = Double(int("Amperage") ?? 0) / 1000
+    result.volts = int("Voltage").map { Double($0) / 1000 }
+    result.amps = int("Amperage").map { Double($0) / 1000 }
     if let data = registryProperty(service, "BatteryData") as? [String: Any] {
         result.designMah = (data["DesignCapacity"] as? NSNumber)?.intValue ?? 0
         result.fullMah = (data["FullChargeCapacity"] as? NSNumber)?.intValue ?? 0

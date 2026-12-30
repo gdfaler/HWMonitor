@@ -43,18 +43,29 @@ struct HistoryChart: View {
     let format: (Double) -> String
     var height: CGFloat = 150
 
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Local private var hover: Date? = nil
 
     private var hovered: HistoryPoint? {
         guard let hover else { return nil }
-        return points.min { abs($0.t.timeIntervalSince(hover)) < abs($1.t.timeIntervalSince(hover)) }
+        guard !points.isEmpty else { return nil }
+        var lo = 0, hi = points.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if points[mid].t < hover { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 { return points.first }
+        if lo == points.count { return points.last }
+        return hover.timeIntervalSince(points[lo - 1].t) <= points[lo].t.timeIntervalSince(hover) ? points[lo - 1] : points[lo]
     }
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 10) {
                 header
-                chart.frame(height: height)
+                Group {
+                    if voiceOver { accessibleChart } else { plot }
+                }.frame(height: height)
             }
         }
     }
@@ -79,9 +90,104 @@ struct HistoryChart: View {
         }
     }
 
-    private var chart: some View {
-        let top = points.flatMap { p in series.compactMap { p[$0.metric] } }.max() ?? 0
-        let axis = scale.resolve(top: top)
+    private var axis: (domain: ClosedRange<Double>, ticks: [Double]) {
+        if case .fixed = scale { return scale.resolve(top: 0) }
+        var peak = 0.0
+        for point in points {
+            for line in series { peak = max(peak, point[line.metric] ?? 0) }
+        }
+        return scale.resolve(top: peak)
+    }
+
+    /// A single drawing surface per chart instead of a view for every point.
+    /// VoiceOver still gets Swift Charts' native adjustable data series below.
+    private var plot: some View {
+        let axis = axis
+        let duration = window.upperBound.timeIntervalSince(window.lowerBound)
+        let selected = hovered
+        let yLabels = axis.ticks.map(format)
+        let timeFormat: Date.FormatStyle = duration > 86400 ? .dateTime.day().month() :
+            (duration >= 1800 ? .dateTime.hour().minute() : .dateTime.hour().minute().second())
+        return GeometryReader { geometry in
+            let width = max(1, geometry.size.width - 64)
+            let height = max(1, geometry.size.height - 30)
+            Canvas { context, _ in
+                let bottom = height + 8
+                func x(_ date: Date) -> CGFloat {
+                    date.timeIntervalSince(window.lowerBound) / duration * width
+                }
+                func y(_ v: Double) -> CGFloat {
+                    let range = axis.domain
+                    return bottom - height * (v - range.lowerBound) / (range.upperBound - range.lowerBound)
+                }
+                func label(_ text: Text) -> Text {
+                    text.font(.caption2).monospacedDigit().foregroundColor(Palette.muted)
+                }
+                var grid = Path()
+                for (index, tick) in axis.ticks.enumerated() {
+                    let location = y(tick)
+                    grid.move(to: CGPoint(x: 0, y: location))
+                    grid.addLine(to: CGPoint(x: width, y: location))
+                    context.draw(label(Text(yLabels[index])), at: CGPoint(x: width + 6, y: location), anchor: .leading)
+                }
+                let ticks = width >= 300 ? 4 : 3
+                for i in 0..<ticks {
+                    let fraction = Double(i) / Double(ticks - 1)
+                    let date = window.lowerBound.addingTimeInterval(duration * fraction)
+                    let location = width * fraction
+                    grid.move(to: CGPoint(x: location, y: 8))
+                    grid.addLine(to: CGPoint(x: location, y: bottom))
+                    let anchor: UnitPoint = i == 0 ? .topLeading : (i == ticks - 1 ? .topTrailing : .top)
+                    context.draw(label(Text(date, format: timeFormat)), at: CGPoint(x: location, y: bottom + 5), anchor: anchor)
+                }
+                context.stroke(grid, with: .color(Palette.grid), lineWidth: 1)
+                context.clip(to: Path(CGRect(x: -1, y: 7, width: width + 2, height: height + 2)))
+                let stroke = StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                for line in series {
+                    var path = Path()
+                    var first: CGPoint?
+                    func finish() {
+                        guard let start = first, let end = path.currentPoint else { return }
+                        if series.count == 1 {
+                            var area = path
+                            area.addLine(to: CGPoint(x: end.x, y: bottom))
+                            area.addLine(to: CGPoint(x: start.x, y: bottom))
+                            area.closeSubpath()
+                            context.fill(area, with: .color(line.color.opacity(0.10)))
+                        }
+                        if start == end { path.addLine(to: end) }
+                        context.stroke(path, with: .color(line.color), style: stroke)
+                        first = nil
+                        path = Path()
+                    }
+                    for point in points {
+                        guard let value = point[line.metric] else { finish(); continue }
+                        let pt = CGPoint(x: x(point.t), y: y(value))
+                        if first == nil { first = pt; path.move(to: pt) } else { path.addLine(to: pt) }
+                    }
+                    finish()
+                }
+                if let selected {
+                    let px = x(selected.t)
+                    context.fill(Path(CGRect(x: px, y: 8, width: 1, height: height)), with: .color(Palette.axis))
+                    for line in series {
+                        guard let value = selected[line.metric] else { continue }
+                        let rect = CGRect(x: px - 4, y: y(value) - 4, width: 8, height: 8)
+                        context.fill(Path(ellipseIn: rect.insetBy(dx: -2, dy: -2)), with: .color(Palette.card))
+                        context.fill(Path(ellipseIn: rect), with: .color(line.color))
+                    }
+                }
+            }
+            .onContinuousHover { phase in
+                if case .active(let pt) = phase, (0...width).contains(pt.x), (8...(height + 8)).contains(pt.y) {
+                    hover = window.lowerBound.addingTimeInterval(duration * pt.x / width)
+                } else { hover = nil }
+            }
+        }
+    }
+
+    private var accessibleChart: some View {
+        let axis = axis
         return Chart {
             if series.count == 1, let only = series.first {
                 ForEach(points) { p in
@@ -123,8 +229,13 @@ struct HistoryChart: View {
         .chartXAxis {
             AxisMarks(values: .automatic(desiredCount: 4)) { _ in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 1)).foregroundStyle(Palette.grid)
-                AxisValueLabel(format: .dateTime.hour().minute().second())
-                    .foregroundStyle(Palette.muted)
+                if window.upperBound.timeIntervalSince(window.lowerBound) > 86400 {
+                    AxisValueLabel(format: .dateTime.day().month())
+                } else if window.upperBound.timeIntervalSince(window.lowerBound) >= 1800 {
+                    AxisValueLabel(format: .dateTime.hour().minute())
+                } else {
+                    AxisValueLabel(format: .dateTime.hour().minute().second())
+                }
             }
         }
         .chartYAxis {

@@ -1,5 +1,5 @@
 // HWMonitor — монитор железа для Mac на Apple Silicon: температуры, нагрузка, питание, процессы
-// и управление нагревом (режим энергосбережения, перевод приложений на экономичные ядра).
+// и управление нагревом (режим энергосбережения, снижение приоритета приложений).
 //
 //  Сборка:  ./build.sh   (нужны Command Line Tools: xcode-select --install)
 //  Всё читается без root: SMC (датчики), IOReport (частоты ядер), libproc (процессы).
@@ -17,28 +17,13 @@ struct HWMonitorApp: App {
             MainView().environmentObject(model)
         }
         .defaultSize(width: 1120, height: 800)
-
-        MenuBarExtra {
-            MenuBarView().environmentObject(model)
-        } label: {
-            MenuBarLabel(state: model.menuBar)
-        }
-        .menuBarExtraStyle(.window)
-    }
-}
-
-struct MenuBarLabel: View {
-    @ObservedObject var state: MenuBarState
-
-    var body: some View {
-        Image(systemName: "thermometer.medium")
-        Text(state.title)
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var termination: DispatchSourceSignal?
+    private var status: StatusController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // По SIGTERM (pkill, выключение) выходим штатно, чтобы вернуть приоритеты замедленным процессам.
@@ -47,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         source.setEventHandler { NSApp.terminate(nil) }
         source.resume()
         termination = source
+        status = StatusController(model: AppModel.shared)
 
         if let dir = ProcessInfo.processInfo.environment["HWMON_SNAPSHOT_DIR"] { LayoutCheck.run(into: dir) }
 
@@ -77,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var mainWindowVisible: Bool {
-        LayoutCheck.isActive || mainWindows.contains { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) }
+        LayoutCheck.isActive || mainWindows.contains { $0.isVisible && !$0.isMiniaturized && ($0.occlusionState.contains(.visible) || (NSApp.isActive && $0.isKeyWindow)) }
     }
 
     private func refreshVisibility() {
@@ -100,14 +86,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Главное окно
 
 struct MainView: View {
+    @Environment(\.openWindow) private var openWindow
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
                 List(selection: $model.page) {
-                    ForEach(Page.allCases) { page in
-                        Label(page.title, systemImage: page.icon).tag(page)
+                    Section(tr("Monitor", "Мониторинг")) {
+                        ForEach([Page.overview, .cpu, .gpu, .memory, .disk, .network, .power, .sensors]) { page in
+                            Label(page.title, systemImage: page.icon).tag(page)
+                        }
+                    }
+                    Section(tr("Tools", "Инструменты")) {
+                        ForEach([Page.processes, .diagnostics, .controls, .history, .settings]) { page in
+                            Label(page.title, systemImage: page.icon).tag(page)
+                        }
                     }
                 }
                 machineSummary
@@ -117,6 +111,7 @@ struct MainView: View {
             detail.navigationTitle(model.page.title)
         }
         .frame(minWidth: 940, minHeight: 620)
+        .onAppear { model.openMonitor = { [openWindow] in openWindow(id: "main") } }
         .alert("HWMonitor", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("OK") {}
         } message: {
@@ -133,11 +128,13 @@ struct MainView: View {
                 Group {
                     switch model.page {
                     case .overview: OverviewView()
-                    case .cpu: CPUView()
+                    case .cpu, .gpu: CPUView()
                     case .sensors: SensorsView()
-                    case .memory: MemoryView()
+                    case .memory, .disk, .network: MemoryView()
                     case .power: PowerView()
-                    case .controls: ControlsView()
+                    case .controls, .settings: ControlsView()
+                    case .history: HistoryView()
+                    case .diagnostics: DiagnosticsView()
                     case .processes: EmptyView()
                     }
                 }
@@ -165,34 +162,51 @@ struct MainView: View {
 
 struct MenuBarView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let s = model.snap
         let severity = thermalSeverity(s.thermalLevel)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Image(systemName: severity.icon).foregroundStyle(severity.color)
-                Text(thermalTitle(s.thermalLevel)).font(.headline)
+                let hot = model.menuBar.heat != nil
+                Image(systemName: hot ? "exclamationmark.triangle.fill" : severity.icon)
+                    .foregroundStyle(hot ? Palette.warning : severity.color)
+                Text(hot ? tr("High heat", "Нагрев") : thermalTitle(s.thermalLevel)).font(.headline)
                 Spacer()
                 Text(model.topology.chip).font(.caption).foregroundStyle(.secondary)
+                Text(fmtTemp(s.tempSoC)).font(.headline.monospacedDigit())
             }
-            VStack(spacing: 7) {
-                line(tr("Chip temperature", "Температура чипа"), fmtTemp(s.tempSoC), s.tempSoC.map { ($0 - 20) / 90 },
-                     s.tempSoC.map { tempSeverity($0).color } ?? Palette.blue)
-                line(tr("CPU", "Процессор"), fmtPct(s.cpuTotal), s.cpuTotal, Palette.blue)
-                line("GPU", fmtPct(s.gpu.utilization ?? s.gpuActive ?? 0), s.gpu.utilization ?? s.gpuActive ?? 0, Palette.aqua)
-                line(tr("Memory", "Память"), fmtBytes(s.mem.used), s.mem.usedFraction, Palette.blue)
-                line(tr("System power", "Мощность системы"), fmtWatts(s.powerSystem), nil, Palette.blue)
-                if let b = s.battery {
-                    line(tr("Battery", "Батарея"), "\(b.percent)%" + (b.charging ? " ⚡" : ""), Double(b.percent) / 100, Palette.blue)
-                }
+            VStack(spacing: 5) {
+                line(tr("CPU", "Процессор"), s.hasCPULoad ? fmtPct(s.cpuTotal) : "—", s.hasCPULoad ? s.cpuTotal : nil, Palette.blue)
+                line("GPU", (s.gpu.utilization ?? s.gpuActive).map(fmtPct) ?? "—", s.gpu.utilization ?? s.gpuActive, Palette.aqua)
+                line(tr("Memory", "Память"), s.mem.total > 0 ? fmtBytes(s.mem.used) : "—", s.mem.total > 0 ? s.mem.usedFraction : nil, Palette.blue)
+                HStack {
+                    Text(tr("System power", "Мощность системы"))
+                    Text(fmtWatts(s.powerSystem)).monospacedDigit()
+                    Spacer()
+                    if let b = s.battery {
+                        Label("\(b.percent)%", systemImage: b.charging ? "battery.100.bolt" : "battery.\(min(4, max(0, (b.percent + 12) / 25)) * 25)")
+                            .monospacedDigit()
+                    }
+                }.font(.callout)
             }
             Divider()
             Toggle(tr("Auto-cooling from \(Int(model.settings.coolThreshold))°", "Автоохлаждение с \(Int(model.settings.coolThreshold))°"), isOn: $model.settings.autoCool)
             Toggle(tr("Keep Mac awake", "Не давать Mac засыпать"), isOn: $model.settings.keepAwake)
+            HStack {
+                ForEach(Profile.allCases) { profile in
+                    Button(profile.title) { model.apply(profile) }.controlSize(.small)
+                }
+            }.disabled(model.lowPowerBusy)
+            if !model.requests.isEmpty {
+                Button(tr("Review cooling requests", "Запросы на замедление")) {
+                    model.page = .controls
+                    model.openMonitor?()
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            }
             Text(statusLine(s)).font(.caption).foregroundStyle(.secondary)
-            let top = model.processes.grouped.sorted { $0.cpu > $1.cpu }.prefix(3)
+            let top = model.processes.topCPU
             if !top.isEmpty {
                 Divider()
                 ForEach(top) { row in
@@ -208,14 +222,14 @@ struct MenuBarView: View {
             Divider()
             HStack {
                 Button(tr("Open Monitor", "Открыть монитор")) {
-                    openWindow(id: "main")
+                    model.openMonitor?()
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 Spacer()
                 Button(tr("Quit", "Выйти")) { NSApp.terminate(nil) }
             }
         }
-        .padding(14)
+        .padding(12)
         .frame(width: 300)
         .onAppear { model.popoverVisible = true }
         .onDisappear { model.popoverVisible = false }

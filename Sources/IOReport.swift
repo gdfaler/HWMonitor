@@ -106,6 +106,7 @@ final class IOReportSampler {
                 default: continue
                 }
                 let watts = Double(IOReportSimpleGetIntegerValue(ch, 0)) * scale / dt
+                guard watts.isFinite, watts >= 0 else { continue }
                 if name == "GPU Energy" {
                     result.gpuWatts = watts
                 } else if watts > 0 {

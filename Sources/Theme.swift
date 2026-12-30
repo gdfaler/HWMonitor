@@ -74,7 +74,7 @@ enum Severity: Int, Comparable {
     }
 }
 
-/// Пороги для кристалла Apple Silicon: троттлинг начинается около 100°.
+/// Цветовые пороги интерфейса. Тепловое давление macOS измеряется отдельно.
 func tempSeverity(_ t: Double) -> Severity {
     t < 70 ? .good : t < 85 ? .warning : t < 98 ? .serious : .critical
 }
@@ -104,9 +104,9 @@ func thermalTitle(_ level: Int) -> String {
 
 func thermalDetail(_ level: Int) -> String {
     switch level {
-    case ...0: return tr("macOS is not limiting performance.", "macOS не ограничивает производительность.")
-    case 1: return tr("macOS has started lowering the chip clock to contain heat.", "macOS начала снижать частоту чипа, чтобы сдержать нагрев.")
-    case 2: return tr("Performance is noticeably limited by heat.", "Производительность заметно ограничена из-за нагрева.")
+    case ...0: return tr("macOS reports normal thermal pressure.", "Тепловое давление macOS в норме.")
+    case 1: return tr("macOS reports elevated thermal pressure.", "macOS сообщает о повышенном тепловом давлении.")
+    case 2: return tr("Heat may reduce performance.", "Производительность заметно ограничена из-за нагрева.")
     default: return tr("Hard limit: the system is close to overheating.", "Жёсткое ограничение: система близка к перегреву.")
     }
 }

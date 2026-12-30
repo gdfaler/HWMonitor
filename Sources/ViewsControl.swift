@@ -2,122 +2,62 @@ import SwiftUI
 
 // MARK: - Процессы
 
-struct ProcNameCell: View {
-    let row: ProcRow
-
-    var body: some View {
-        HStack(spacing: 6) {
-            ProcIcon(pid: row.mainPid)
-            Text(row.name).lineLimit(1)
-            if row.isGroup, row.pids.count > 1 {
-                Text("\(row.pids.count)").font(.caption).foregroundStyle(Palette.muted)
-            }
-            if row.throttled { tag(tr("slowed", "замедлен"), "tortoise.fill") }
-            if row.stopped { tag(tr("paused", "пауза"), "pause.fill") }
-            if !row.owned { tag(tr("system", "система"), "lock.fill") }
-        }
-    }
-
-    private func tag(_ text: String, _ icon: String) -> some View {
-        Label(text, systemImage: icon)
-            .font(.caption2)
-            .foregroundStyle(Palette.ink2)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(Palette.grid, in: Capsule())
-            .fixedSize()
-    }
-}
-
 struct ProcessesView: View {
     @ObservedObject var store: ProcessStore
     @AppStorage("groupProcesses") private var grouped = true
     @AppStorage("onlyMine") private var onlyMine = false
     @Local private var search = ""
-    @Local private var sortOrder = [KeyPathComparator(\ProcRow.cpu, order: .reverse)]
-    @Local private var selection = Set<String>()
+    @Local private var selected: ProcRow? = nil
     @Local private var pendingKill: ProcRow? = nil
 
     private var model: AppModel { AppModel.shared }
 
     private var rows: [ProcRow] {
-        var list = grouped ? store.grouped : store.flat
+        var list = grouped ? store.grouped : model.flatProcessRows()
         if onlyMine { list = list.filter(\.owned) }
         if !search.isEmpty { list = list.filter { $0.name.localizedCaseInsensitiveContains(search) } }
-        // При равных значениях порядок фиксируем по имени, чтобы строки не прыгали между замерами.
-        return list.sorted(using: sortOrder + [KeyPathComparator(\ProcRow.name), KeyPathComparator(\ProcRow.id)])
+        return list
     }
 
     var body: some View {
-        table
-            .safeAreaInset(edge: .bottom, spacing: 0) { footer }
-            .searchable(text: $search, placement: .toolbar, prompt: tr("Search by name", "Поиск по названию"))
-            .toolbar {
-                ToolbarItemGroup {
-                    Toggle(tr("Group by app", "По приложениям"), isOn: $grouped)
-                        .help(tr("Combine an app's processes into one row", "Объединять процессы одного приложения в одну строку"))
-                    Toggle(tr("Mine only", "Только мои"), isOn: $onlyMine)
-                        .help(tr("Hide system processes that can't be controlled", "Скрыть системные процессы, которыми нельзя управлять"))
-                }
+        VStack(spacing: 0) {
+            ProcessTable(rows: rows, selection: selected?.id, inspect: { selected = $0; model.refreshAfterInteraction() }) { pendingKill = $0 }
+                .onChange(of: grouped) { selected = nil }
+                .onChange(of: onlyMine) { selected = nil }
+                .onChange(of: search) { selected = nil }
+            if let selected, let trace = model.processHistory.traces[selected.id] {
+                ProcessInspector(row: selected, trace: trace, time: model.processHistory.time) { self.selected = nil }
+            } else if store.grouped.isEmpty {
+                Text(tr("Collecting process counters…", "Собираем показатели процессов…")).padding(8)
             }
-            .confirmationDialog(tr("Force quit?", "Завершить принудительно?"), isPresented: killBinding, presenting: pendingKill) { row in
-                Button(tr("Force Quit “\(row.name)”", "Завершить «\(row.name)»"), role: .destructive) { model.quit(row, force: true) }
-            } message: { _ in
-                Text(tr("Unsaved data in the app will be lost.", "Несохранённые данные приложения будут потеряны."))
+            footer
+        }
+        .searchable(text: $search, placement: .toolbar, prompt: tr("Search by name", "Поиск по названию"))
+        .toolbar {
+            ToolbarItemGroup {
+                Toggle(tr("Group by app", "По приложениям"), isOn: $grouped)
+                    .help(tr("Combine an app's processes into one row", "Объединять процессы одного приложения в одну строку"))
+                Toggle(tr("Mine only", "Только мои"), isOn: $onlyMine)
+                    .help(tr("Hide system processes that can't be controlled", "Скрыть системные процессы, которыми нельзя управлять"))
             }
+        }
+        .confirmationDialog(tr("Force quit?", "Завершить принудительно?"), isPresented: killBinding, presenting: pendingKill) { row in
+            Button(tr("Force Quit “\(row.name)”", "Завершить «\(row.name)»"), role: .destructive) { model.quit(row, force: true) }
+        } message: { _ in
+            Text(tr("Unsaved data in the app will be lost.", "Несохранённые данные приложения будут потеряны."))
+        }
     }
 
     private var killBinding: Binding<Bool> {
         Binding(get: { pendingKill != nil }, set: { if !$0 { pendingKill = nil } })
     }
 
-    private var table: some View {
-        Table(rows, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn(tr("Process", "Процесс"), value: \.name) { row in
-                ProcNameCell(row: row)
-            }
-            TableColumn("CPU", value: \.cpu) { row in
-                Text(fmtNumber(row.cpu, digits: 1) + "%").monospacedDigit()
-            }
-            .width(min: 60, ideal: 70, max: 90)
-            TableColumn(tr("Memory", "Память"), value: \.mem) { row in
-                Text(fmtBytes(row.mem)).monospacedDigit()
-            }
-            .width(min: 70, ideal: 80, max: 100)
-            TableColumn(tr("Power", "Мощность"), value: \.power) { row in
-                Text(row.power > 0.005 ? fmtNumber(row.power, digits: 2) + tr(" W", " Вт") : "—").monospacedDigit()
-            }
-            .width(min: 70, ideal: 80, max: 100)
-            TableColumn(tr("Fast cores", "Быстрые ядра"), value: \.pShare) { row in
-                Text(row.pShare >= 0 ? fmtPct(row.pShare) : "—").monospacedDigit()
-                    .help(tr("Share of CPU time spent on performance cores", "Доля процессорного времени, проведённая на быстрых ядрах"))
-            }
-            .width(min: 100, ideal: 110, max: 140)
-            TableColumn("") { row in
-                Menu {
-                    actions(for: row)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .disabled(!row.owned)
-                .help(row.owned ? tr("Actions", "Действия") : tr("System process — can't be controlled", "Системный процесс — управление недоступно"))
-            }
-            .width(34)
-        }
-        .contextMenu(forSelectionType: String.self) { ids in
-            if let row = rows.first(where: { ids.contains($0.id) }), row.owned {
-                actions(for: row)
-            }
-        }
-    }
-
     /// Не больше двух строк: текст с неограниченной высотой при расчёте минимального размера окна
     /// складывается в столбик по слову и раздувает всю панель.
     private var footer: some View {
         HStack(spacing: 12) {
-            Text(tr("“Slow down” in the ⋯ menu moves an app to efficiency cores: it keeps working but heats the chip far less. 100% CPU is one full core.", "«Замедлить» в меню ⋯ переводит приложение на экономичные ядра: оно работает дальше, но греет чип в разы меньше. CPU 100% — одно ядро целиком."))
+            Text(tr("Select a row for history. 100% CPU = one core. GPU time may overlap.",
+                    "Выберите строку для графика. 100% CPU — одно ядро. Время GPU может пересекаться."))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -131,19 +71,6 @@ struct ProcessesView: View {
         .padding(.vertical, 10)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
-    }
-
-    @ViewBuilder
-    private func actions(for row: ProcRow) -> some View {
-        Button(row.throttled ? tr("Restore Normal Priority", "Вернуть обычный приоритет") : tr("Slow Down (Efficiency Cores Only)", "Замедлить (только экономичные ядра)")) {
-            model.setThrottled(row, !row.throttled)
-        }
-        Button(row.stopped ? tr("Resume", "Продолжить") : tr("Pause", "Приостановить")) {
-            model.setSuspended(row, !row.stopped)
-        }
-        Divider()
-        Button(tr("Quit", "Завершить")) { model.quit(row, force: false) }
-        Button(tr("Force Quit…", "Завершить принудительно…"), role: .destructive) { pendingKill = row }
     }
 }
 
@@ -188,30 +115,29 @@ struct ControlsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Card {
-                Label {
-                    Text(tr("\(model.topology.model) has no fan, so there is no fan speed to tune: the chip cools through the chassis, and macOS lowers its clock when it overheats. What you can control is how much heat is produced — with Low Power Mode and by choosing which apps may use the fast cores.", "У \(model.topology.model) нет вентилятора, поэтому обороты настраивать нечем: чип остывает через корпус, а при перегреве macOS сама снижает его частоту. Управлять можно тем, сколько тепла выделяется, — режимом энергосбережения и тем, каким приложениям разрешены быстрые ядра."))
-                        .font(.callout)
-                        .foregroundStyle(Palette.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "info.circle").foregroundStyle(Palette.muted)
+            if model.page == .settings {
+                generalCard
+                IndicatorSettings()
+            } else {
+                Card {
+                    Label(tr("macOS controls core assignment. HWMonitor lowers app priority and checks temperature every second during automatic cooling.",
+                             "Ядра выбирает macOS. При автоохлаждении HWMonitor снижает приоритет приложений и проверяет температуру каждую секунду."),
+                          systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                 }
-            }
-
-            Text(tr("Presets", "Профили")).font(.title3.weight(.semibold)).foregroundStyle(Palette.ink)
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(Profile.allCases) { profile in
-                    ProfileButton(profile: profile, active: model.activeProfile == profile) { model.apply(profile) }
+                Text(tr("Presets", "Профили")).font(.title3.weight(.semibold)).foregroundStyle(Palette.ink)
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(Profile.allCases) { profile in
+                        ProfileButton(profile: profile, active: model.activeProfile == profile) { model.apply(profile) }.disabled(model.lowPowerBusy)
+                    }
                 }
-            }
 
-            HStack(alignment: .top, spacing: 12) {
-                lowPowerCard
-                awakeCard
+                HStack(alignment: .top, spacing: 12) {
+                    lowPowerCard
+                    awakeCard
+                }
+                coolingCard
+                RuleEditor()
             }
-            coolingCard
-            generalCard
         }
     }
 
@@ -225,8 +151,10 @@ struct ControlsView: View {
                 }
                 Text(tr("macOS limits the chip clock and screen brightness. It is the strongest way to reduce heat: lower performance, but a noticeably cooler chassis and longer battery life.", "macOS ограничивает частоту чипа и яркость. Самый сильный способ снизить нагрев: производительность ниже, зато корпус заметно холоднее и батареи хватает дольше."))
                     .font(.callout).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
-                Toggle(tr("On battery", "При работе от батареи"), isOn: Binding(get: { model.lowPower.battery },
-                                                                 set: { model.setLowPower(battery: $0, ac: nil) }))
+                if model.lowPower.hasBattery {
+                    Toggle(tr("On battery", "При работе от батареи"), isOn: Binding(get: { model.lowPower.battery },
+                                                                     set: { model.setLowPower(battery: $0, ac: nil) }))
+                }
                 Toggle(tr("On power adapter", "При питании от адаптера"), isOn: Binding(get: { model.lowPower.ac },
                                                                   set: { model.setLowPower(battery: nil, ac: $0) }))
                 Text(tr("Now: \(model.snap.lowPower ? "on" : "off"). macOS will ask for an administrator password to change it.", "Сейчас: \(model.snap.lowPower ? "включён" : "выключен"). Для изменения macOS запросит пароль администратора."))
@@ -234,7 +162,7 @@ struct ControlsView: View {
                 Button(tr("Open Battery Settings", "Открыть настройки батареи")) { PowerMode.openBatterySettings() }
                     .buttonStyle(.link)
             }
-            .disabled(model.lowPowerBusy)
+            .disabled(model.lowPowerBusy || !model.lowPower.known)
         }
     }
 
@@ -263,8 +191,18 @@ struct ControlsView: View {
                     }
                     Toggle("", isOn: $model.settings.autoCool).labelsHidden().toggleStyle(.switch)
                 }
-                Text(tr("When the chip overheats, the heaviest background apps are moved to efficiency cores. They keep working, just slower. Priority comes back on its own when the app finishes its heavy work or you switch to it.", "Когда чип перегревается, самые прожорливые фоновые приложения переводятся на экономичные ядра. Они продолжают работать, но медленнее. Приоритет возвращается сам, когда приложение закончит тяжёлую работу или вы на него переключитесь."))
+                Text(tr("Above threshold for 2, 6 or 12 seconds, lower priority for up to 1, 2 or 3 apps. At +10° or severe pressure, allow three immediately.",
+                        "Через 2, 6 и 12 секунд перегрева снижается приоритет одного, двух и трех приложений. При превышении порога на 10° или сильном тепловом давлении — до трех сразу."))
                     .font(.callout).foregroundStyle(Palette.ink2).fixedSize(horizontal: false, vertical: true)
+                KeyValue(tr("Current stage", "Текущий этап"), model.snap.tempSoC == nil && model.snap.thermalLevel == 0 ? tr("No temperature data", "Нет данных о температуре") : model.cooling.stage.title)
+                ForEach(model.requests) { row in
+                    HStack {
+                        Text(tr("Lower priority for \(row.name)?", "Снизить приоритет \(row.name)?"))
+                        Spacer()
+                        Button(tr("Allow", "Разрешить")) { model.answer(row, allow: true) }
+                        Button(tr("Skip", "Пропустить")) { model.answer(row, allow: false) }
+                    }
+                }
                 Group {
                     HStack {
                         Text(tr("Chip temperature threshold", "Порог температуры чипа")).frame(width: 240, alignment: .leading)
@@ -278,7 +216,7 @@ struct ControlsView: View {
                     }
                     Text(tr("Chip now: \(fmtTemp(model.snap.tempSoC)). An app counts as done when its load drops below the threshold and the chip has cooled to \(Int(s.coolThreshold - 10))°.", "Сейчас чип: \(fmtTemp(model.snap.tempSoC)). Приложение считается закончившим работу, когда его нагрузка упала ниже порога, а чип остыл до \(Int(s.coolThreshold - 10))°."))
                         .font(.caption).foregroundStyle(Palette.muted)
-                    Toggle(tr("Also react when macOS starts throttling on its own", "Срабатывать и когда macOS сама начала снижать частоту"), isOn: $model.settings.coolOnPressure)
+                    Toggle(tr("Also respond to thermal pressure", "Реагировать на тепловое давление macOS"), isOn: $model.settings.coolOnPressure)
                     Toggle(tr("Leave the app I'm using alone", "Не трогать приложение, с которым я сейчас работаю"), isOn: $model.settings.coolSpareFrontmost)
                     Toggle(tr("Send notifications", "Присылать уведомления"), isOn: $model.settings.coolNotify)
                     HStack {
@@ -331,6 +269,8 @@ struct ControlsView: View {
                     }
                     .labelsHidden().fixedSize()
                 }
+                Toggle(tr("Full readings every 5 s while idle", "Полный опрос раз в 5 с в фоновом режиме"), isOn: $model.settings.adaptive)
+                Toggle(tr("Keep 7 days of local history", "Хранить историю 7 дней на этом Mac"), isOn: $model.settings.historyEnabled)
                 Toggle(tr("Launch at login", "Запускать при входе в систему"), isOn: Binding(get: { model.loginItem },
                                                                        set: { model.setLoginItem($0) }))
                 HStack {
@@ -344,7 +284,7 @@ struct ControlsView: View {
                         Button(tr("Restart to Apply", "Перезапустить")) { relaunchApp() }
                     }
                 }
-                Text(tr("You can close the window — the monitor stays in the menu bar and keeps watching the temperature.", "Окно можно закрыть — монитор останется в строке меню и продолжит следить за температурой."))
+                Text(tr("Closing the window keeps the monitor in the menu bar. Auto-cooling checks temperature every second even with slower idle polling.", "При закрытом окне монитор остается в строке меню. Автоохлаждение проверяет температуру каждую секунду даже при редком фоновом опросе."))
                     .font(.caption).foregroundStyle(Palette.muted)
             }
         }
