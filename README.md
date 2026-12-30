@@ -93,7 +93,7 @@ The implementation lives in [Sources](Sources/). Start with [Model.swift](Source
 | `Processes.swift` | process list and per-process load |
 | `ProcessGuard.swift` | every change to other processes: identity checks, protected list, recovery journal |
 | `Controls.swift` | Low Power Mode, keep-awake, notifications, launch at login |
-| `Localization.swift` | interface language: `tr("English", "Русский")` for every UI string |
+| `Localization.swift` | English and Russian interface strings selected by `tr` |
 | `Model.swift` | background sampling, history, auto-cooling, settings |
 | `App.swift`, `Views*.swift`, `Charts.swift`, `Theme.swift` | user interface |
 
